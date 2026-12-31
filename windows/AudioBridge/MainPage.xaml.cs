@@ -1,0 +1,237 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Text.Json;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media.Imaging;
+using QRCoder;
+using Windows.Storage.Streams;
+
+namespace AudioBridge;
+
+public sealed partial class MainPage : Page, IDisposable
+{
+    private record Settings(string Id = "", string Name = "", int Volume = 70, bool Enabled = true);
+    private readonly string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AudioBridge");
+    private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(1) };
+    private Settings settings = new();
+    private Identity? identity;
+    private Receiver? receiver;
+    private bool updating;
+    private string[] addresses = [];
+    private OutputSnapshot? outputs;
+    private OutputMonitor? monitor;
+    private readonly CancellationTokenSource lifetime = new();
+    private Task saveTask = Task.CompletedTask;
+    private int revision;
+    private volatile bool saveFailed;
+    private string config => Path.Combine(folder, "settings.json");
+
+    public MainPage()
+    {
+        InitializeComponent();
+        try
+        {
+            if (File.Exists(config)) settings = JsonSerializer.Deserialize<Settings>(File.ReadAllText(config)) ?? new();
+            identity = new Identity(folder);
+            receiver = new Receiver(identity);
+            receiver.Start(false);
+            var ui = DispatcherQueue;
+            monitor = new OutputMonitor(snapshot => ui.TryEnqueue(() => UpdateDevices(snapshot)));
+            _ = WatchNetwork(receiver, lifetime.Token);
+            Volume.Value = settings.Volume;
+            EnabledSwitch.IsOn = settings.Enabled;
+            Volume.ValueChanged += (_, _) => Change();
+            EnabledSwitch.Toggled += (_, _) => Change();
+            Change(false);
+            timer.Tick += (_, _) => Refresh();
+            Refresh();
+            timer.Start();
+        }
+        catch (Exception e)
+        {
+            State.Text = "无法启动接收端";
+            Detail.Text = e.Message;
+            Pair.IsEnabled = EnabledSwitch.IsEnabled = false;
+            Dispose();
+        }
+    }
+
+    private void Change(bool persist = true)
+    {
+        if (receiver == null) return;
+        receiver.Gain = (float)Volume.Value / 100;
+        Percent.Text = $"{Volume.Value:0}%";
+        settings = settings with { Volume = (int)Volume.Value, Enabled = EnabledSwitch.IsOn };
+        SetRoute();
+        if (!persist) return;
+        var copy = settings;
+        int version = Interlocked.Increment(ref revision);
+        string path = config;
+        saveTask = saveTask.ContinueWith(_ =>
+        {
+            if (Volatile.Read(ref revision) != version) return;
+            try
+            {
+                File.WriteAllText(path + ".tmp", JsonSerializer.Serialize(copy));
+                File.Move(path + ".tmp", path, true);
+                saveFailed = false;
+            }
+            catch (Exception) { saveFailed = true; }
+        }, TaskScheduler.Default);
+    }
+
+    private async Task WatchNetwork(Receiver server, CancellationToken token)
+    {
+        while (!token.IsCancellationRequested)
+        {
+            try
+            {
+                var ips = await Task.Run(() =>
+                {
+                    var network = Receiver.Addresses();
+                    server.Announce(network);
+                    return network.Select(a => a.ToString()).ToArray();
+                }, token);
+                if (token.IsCancellationRequested) break;
+                if (!ips.SequenceEqual(addresses))
+                {
+                    addresses = ips;
+                    Addresses.ItemsSource = ips;
+                    Addresses.SelectedIndex = ips.Length > 0 ? 0 : -1;
+                }
+            }
+            catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex); }
+            try { await Task.Delay(10000, token); }
+            catch (OperationCanceledException) { break; }
+        }
+    }
+
+    private void UpdateDevices(OutputSnapshot snapshot)
+    {
+        if (receiver == null) return;
+        outputs = snapshot;
+        var choices = snapshot.Devices.Prepend(new Endpoint("", "跟随系统默认输出")).ToList();
+        if (settings.Id != "" && snapshot.Resolve(settings.Id) == null)
+            choices.Add(new Endpoint(settings.Id, settings.Name + "（未连接）"));
+        updating = true;
+        try
+        {
+            Devices.ItemsSource = choices;
+            Devices.SelectedItem = choices.First(d => d.Id == settings.Id);
+        }
+        finally { updating = false; }
+        SetRoute();
+        Refresh();
+    }
+
+    private void SetRoute()
+    {
+        if (receiver == null) return;
+        var chosen = outputs?.Resolve(settings.Id);
+        receiver.Output = new(chosen?.Id ?? "", settings.Enabled && chosen != null);
+        string hint = settings.Id == ""
+            ? $"当前输出 · {chosen?.Name ?? "暂无设备"}。耳机断开时可能切到电脑扬声器。"
+            : "固定到所选设备，断开时手机恢复本地播放，重连后自动流转。";
+        if (Hint.Text != hint) Hint.Text = hint;
+    }
+    private void SelectDevice(object sender, SelectionChangedEventArgs e)
+    {
+        if (updating || Devices.SelectedItem is not Endpoint device || device.Id == settings.Id) return;
+        settings = settings with { Id = device.Id, Name = device.Name };
+        Change();
+        Refresh();
+    }
+
+    public void SetVisible(bool visible)
+    {
+        if (!visible)
+        {
+            timer.Stop();
+            if (PairPanel.Visibility == Visibility.Visible) HidePair();
+            return;
+        }
+        Refresh();
+        timer.Start();
+    }
+
+    private void Refresh()
+    {
+        if (receiver == null || identity == null) return;
+        State.Text = !settings.Enabled ? "已暂停接收" : receiver.State;
+        Detail.Text = outputs == null ? "正在读取播放设备…" :
+            !receiver.Output.Active && settings.Enabled ? "等待设备上线 · " + (settings.Id == "" ? "系统默认输出" : settings.Name) :
+            receiver.Peer.Length > 0 ? "已连接 · " + receiver.Peer :
+            identity.Paired ? "已配对，请在手机上开始流转。" : "请在手机上打开 AudioBridge，扫描配对码。";
+        Stats.Text = receiver.Metrics;
+        Stats.Visibility = Stats.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        Forget.IsEnabled = identity.Paired;
+        Pair.IsEnabled = receiver.Peer.Length == 0;
+        if (identity.PairingCode == null && PairPanel.Visibility == Visibility.Visible) HidePair();
+        Footer.Text = saveFailed ? "偏好设置未保存" : receiver.Discovery.Length > 0 ? receiver.Discovery :
+            "关闭窗口后在托盘运行  ·  " + (addresses.FirstOrDefault() ?? "未连接局域网");
+    }
+    private void ShowPair(object sender, RoutedEventArgs e)
+    {
+        if (identity == null) return;
+        if (PairPanel.Visibility == Visibility.Visible) { HidePair(); return; }
+        identity.EnablePairing();
+        PairPanel.Visibility = Visibility.Visible;
+        Pair.Content = "收起配对码";
+        Draw();
+        PairPanel.UpdateLayout();
+        PairPanel.StartBringIntoView();
+    }
+    public void HidePair()
+    {
+        identity?.CancelPairing();
+        PairPanel.Visibility = Visibility.Collapsed;
+        Code.Source = null;
+        Manual.Text = "";
+        Pair.Content = "配对手机";
+    }
+    private void RefreshCode(object sender, SelectionChangedEventArgs e) => Draw();
+    private void Draw()
+    {
+        Code.Source = null;
+        if (identity?.PairingCode is not string pin || Addresses.SelectedItem is not string ip) return;
+        var hash = identity.Fingerprint;
+        Manual.Text = $"手动配对码   {pin}   ·   指纹   " + string.Join(" ", Enumerable.Range(0, 6).Select(i => hash.Substring(4*i, 4)));
+        var bytes = PngByteQRCodeHelper.GetQRCode($"AB1|{ip}|{hash}|{pin}", QRCodeGenerator.ECCLevel.M, 7);
+        using var stream = new InMemoryRandomAccessStream();
+        using var writer = stream.AsStreamForWrite();
+        writer.Write(bytes);
+        writer.Flush();
+        stream.Seek(0);
+        var bitmap = new BitmapImage();
+        bitmap.SetSource(stream);
+        Code.Source = bitmap;
+    }
+    private async void RemovePhone(object sender, RoutedEventArgs e)
+    {
+        var confirm = new ContentDialog {
+            Title = "取消与手机的配对？", Content = "当前流转将停止，手机可能恢复外放。下次连接需要重新扫码。",
+            PrimaryButtonText = "取消配对", CloseButtonText = "返回", XamlRoot = XamlRoot
+        };
+        if (await confirm.ShowAsync() == ContentDialogResult.Primary)
+        {
+            receiver?.Revoke();
+            HidePair();
+            Refresh();
+        }
+    }
+    public void Dispose()
+    {
+        timer.Stop();
+        lifetime.Cancel();
+        monitor?.Dispose();
+        saveTask.Wait(500);
+        receiver?.Dispose();
+        identity?.Dispose();
+        receiver = null;
+        identity = null;
+    }
+}

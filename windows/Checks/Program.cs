@@ -1,0 +1,222 @@
+using AudioBridge;
+using System.Buffers.Binary;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using Concentus;
+using Concentus.Enums;
+using NAudio.Wave;
+
+static void Expect(bool ok, string name)
+{
+    if (!ok) throw new Exception("FAIL " + name);
+    Console.WriteLine("PASS " + name);
+}
+static byte[] Wrap(byte[] key, long seq, byte[] pcm)
+{
+    var packet = new byte[24 + pcm.Length];
+    var iv = new byte[12];
+    BinaryPrimitives.WriteInt64BigEndian(iv.AsSpan(4), seq);
+    iv.AsSpan(4).CopyTo(packet);
+    using var cipher = new AesGcm(key, 16);
+    cipher.Encrypt(iv, pcm, packet.AsSpan(8, pcm.Length), packet.AsSpan(8 + pcm.Length));
+    return packet;
+}
+var folder = Directory.CreateTempSubdirectory("bridge-check-");
+try
+{
+    using var id = new Identity(folder.FullName);
+    if (args is ["emulator", var path])
+    {
+        using var host = new Receiver(id, (_, q) => new Meter(q, true));
+        host.Start(false);
+        host.Output = new Route("meter", true);
+        id.EnablePairing();
+        File.WriteAllText(path, $"AB1|10.0.2.2|{id.Fingerprint}|{id.PairingCode}");
+        for (int i = 0; i < 100 && Meter.Complete < 3; i++)
+        {
+            Thread.Sleep(500);
+            Console.WriteLine($"{host.State} {host.Metrics}");
+        }
+        Expect(Meter.Complete == 3, "3 decoded streams with signal");
+        return;
+    }
+
+    using var session = new StreamSession("fast");
+    session.Audio.Gain = 1;
+    byte[] data = new byte[960];
+    data[0] = 23;
+    var second = Wrap(session.Key, 1, data);
+    Expect(session.Accept(second) && !session.Accept(second), "duplicate");
+    second[^1] ^= 1;
+    Expect(!session.Accept(second) && !session.Accept([]), "tampered and truncated");
+    Expect(session.Accept(Wrap(session.Key, 0, new byte[960])), "out of order");
+    for (int i = 2; i < 5; i++) session.Accept(Wrap(session.Key, i, data));
+    byte[] read = new byte[1920];
+    session.Audio.Read(read, 0, 721);
+    session.Audio.Read(read, 721, 1199);
+    Expect(read[960] == 23 && read[0] == 0, "ordered partial reads");
+    session.Audio.Read(read, 0, 1920);
+    session.Audio.Read(read, 0, 960);
+    session.Audio.Read(read, 0, 960);
+    Expect(session.Audio.Stats is { Lost: 1, Target: 35 } && !session.Accept(second), "underflow");
+    for (var i = 3; i < 200; i++) session.Audio.Offer(i, data);
+    Expect(session.Audio.Stats is { Length: <= 200, Resets: > 0 }, "bounded queue");
+    using (var burst = new AudioQueue("hifi"))
+    {
+        for (int i = 0; i < 18; i++) burst.Offer(i, data);
+        Expect(burst.Stats is { Length: 90, Target: 50, Resets: 0 }, "retain temporary backlog");
+    }
+    using (var conceal = new AudioQueue("fast"))
+    {
+        var constant = new byte[960];
+        for (int i = 0; i < constant.Length; i += 2) BinaryPrimitives.WriteInt16LittleEndian(constant.AsSpan(i), 1000);
+        for (int i = 0; i < 7; i++) if (i != 3) conceal.Offer(i, constant);
+        for (int i = 0; i < 4; i++) conceal.Read(read, 0, 960);
+        Expect(BinaryPrimitives.ReadInt16LittleEndian(read) > 0 &&
+            BinaryPrimitives.ReadInt16LittleEndian(read.AsSpan(958)) == 0 && conceal.Stats.Resets == 0, "conceal isolated PCM gap");
+        for (int i = 7; i < 4020; i++)
+        {
+            conceal.Offer(i, constant);
+            conceal.Read(read, 0, 960);
+            if (i == 3900) Expect(conceal.Stats.Target == 35, "hold target through 19 seconds");
+        }
+        Expect(conceal.Stats.Target == 30, "recover after 20 stable seconds");
+    }
+    foreach (double speed in new[] { 1.0, .999, 1.001 })
+    {
+        // 1024 stereo pairs per HAL read, 240 per packet. Include periodic Wi-Fi bursts.
+        using var clock = new AudioQueue("hifi");
+        var schedule = new PriorityQueue<int, double>();
+        int sequence = 0;
+        for (int batch = 1; batch <= 5700; batch++)
+        {
+            double t = batch * 1024.0 / (48 * speed);
+            double arrival = t + 4 + 2 * Math.Sin(batch * .77) + (t % 12000 < 24 ? 32 : 0);
+            while ((sequence + 1) * 240 <= batch * 1024) schedule.Enqueue(sequence++, arrival);
+        }
+        for (int t = 4; t <= 120000; t += 10)
+        {
+            while (schedule.TryPeek(out _, out double arrival) && arrival <= t)
+                clock.Offer(schedule.Dequeue(), data);
+            clock.Read(read, 0, read.Length);
+        }
+        var s = clock.Stats;
+        Console.WriteLine($"clock={speed} depth={s.Length} lost={s.Lost} late={s.Late} resets={s.Resets}");
+        Expect(s.Played > 23900 && s.Resets == 0 && s.Lost == 0 && s.Length is >= 10 and <= 85, "120s burst and drift");
+    }
+    using var enc = OpusCodecFactory.CreateEncoder(48000, 2, OpusApplication.OPUS_APPLICATION_RESTRICTED_LOWDELAY);
+    using var opus = new StreamSession("opus");
+    var encoded = new byte[1275];
+    for (var i = 0; i < 8; i++)
+    {
+        short[] samples = Enumerable.Range(0, 480).Select(t => (short)(2000 * Math.Sin(t / 12.0))).ToArray();
+        int length = enc.Encode(samples, 240, encoded, encoded.Length);
+        if (!opus.Accept(Wrap(opus.Key, i, encoded[..length]))) throw new Exception();
+    }
+    opus.Audio.Read(read, 0, 1920);
+    Expect(read.Any(v => v > 0), "5 ms Opus");
+    var snapshot = OutputSnapshot.Scan();
+    var devices = snapshot.Devices.ToList();
+    var simulated = new OutputSnapshot([new Endpoint("a", "A"), new Endpoint("b", "B")], "b");
+    Expect(simulated.Resolve("")?.Id == "b" && simulated.Resolve("a")?.Id == "a" &&
+        simulated.Resolve("gone") == null && (simulated with { DefaultId = "a" }).Resolve("")?.Id == "a", "follow default and pin output");
+    Console.WriteLine("System default: " + snapshot.Resolve("")?.Name);
+    Console.WriteLine("Render endpoints: " + devices.Count);
+    if (devices.Count > 0)
+    {
+        using var silence = new AudioQueue("fast");
+        using var speaker = new Speaker(devices[0].Id, silence);
+        Thread.Sleep(250);
+        Expect(speaker.Running, "WASAPI shared playback / silence");
+    }
+
+    const int checkPort = 48373;
+    using var switched = new ManualResetEventSlim();
+    using var receiver = new Receiver(id, (name, q) =>
+    {
+        if (name == "other") { Thread.Sleep(100); switched.Set(); }
+        return new Meter(q);
+    }, checkPort);
+    receiver.Start(false);
+    id.EnablePairing();
+    string code = id.PairingCode!;
+    using var tcp = new TcpClient("127.0.0.1", checkPort);
+    tcp.ReceiveTimeout = 4000;
+    using var tls = new SslStream(tcp.GetStream(), false, (_, cert, _, _) =>
+        cert?.GetCertHashString(HashAlgorithmName.SHA256) == id.Fingerprint);
+    tls.AuthenticateAsClient("AudioBridge");
+    using var reader = new StreamReader(tls, Encoding.ASCII);
+    string Exchange(string request)
+    {
+        tls.Write(Encoding.ASCII.GetBytes(request + "\n"));
+        return reader.ReadLine() ?? throw new IOException("No reply");
+    }
+    string token = Exchange($"AB1 {code} fast")[3..];
+    Expect(token.Length == 64 && id.Login(code) == null, "single use");
+    Expect(Exchange("PING 0") == "WAIT", "wait for device");
+    receiver.Output = new("sink", true);
+    var play = Exchange("PING 1");
+    Expect(play.StartsWith("PLAY "), "start on connect");
+    var k = Convert.FromHexString(play[5..]);
+    using var udp = new UdpClient();
+    for (int i = 0; i < 12; i++)
+    {
+        var packet = Wrap(k, i, data);
+        udp.Send(packet, packet.Length, "127.0.0.1", checkPort);
+        Thread.Sleep(5);
+    }
+    Expect(Exchange("PING 2") == "LIVE" && receiver.Streaming, "TCP TLS + UDP");
+    receiver.Output = new("other", true);
+    Expect(Exchange("PING 2") == "LIVE" && switched.Wait(2000) && Exchange("PING 2") == "LIVE",
+        "hot swap preserves control and capture");
+    receiver.Output = new("sink", false);
+    Expect(Exchange("PING 2") == "WAIT" && !receiver.Streaming, "release on disconnect");
+    receiver.Output = new("sink", true);
+    Expect(Exchange("PING 2") != play, "fresh key after resume");
+    Thread.Sleep(3150);
+    Expect(Exchange("PING 2") == "NOAUDIO", "UDP timeout");
+    using var reloaded = new Identity(folder.FullName);
+    Expect(reloaded.Login(token) != null && reloaded.Fingerprint == id.Fingerprint, "persistent identity");
+    reloaded.Forget();
+    Expect(reloaded.Login(token) == null, "revocation");
+}
+finally { folder.Delete(true); }
+
+sealed class Meter : IDisposable, IWaveProvider
+{
+    public static int Complete;
+    readonly IDisposable sink;
+    readonly IWaveProvider queue;
+    public WaveFormat WaveFormat => queue.WaveFormat;
+    int signal;
+    public Meter(IWaveProvider q, bool useSpeaker = false)
+    {
+        queue = q;
+        if (useSpeaker)
+        {
+            sink = new Speaker(Endpoint.Enumerate().First().Id, this);
+            return;
+        }
+        var data = new byte[1920];
+        sink = new Timer(_ => {
+            lock (data) Read(data, 0, data.Length);
+        }, null, 30, 10);
+    }
+    public int Read(byte[] data, int offset, int count)
+    {
+        queue.Read(data, offset, count);
+        var samples = data.AsSpan(offset, count);
+        if (samples.ContainsAnyExcept((byte)0)) Interlocked.Add(ref signal, count);
+        samples.Clear(); // Exercise WASAPI without playing a test tone to the user.
+        return count;
+    }
+    public void Dispose()
+    {
+        sink.Dispose();
+        Console.WriteLine($"non-silent buffer bytes: {signal}");
+        if (signal > 192000) Interlocked.Increment(ref Complete);
+    }
+}
+

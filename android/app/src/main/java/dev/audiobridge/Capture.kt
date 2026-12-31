@@ -1,0 +1,79 @@
+package dev.audiobridge
+
+import android.annotation.SuppressLint
+import android.content.AttributionSource
+import android.content.Context
+import android.content.ContextWrapper
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.os.Process
+import android.os.SystemClock
+import kotlin.system.exitProcess
+
+// Shizuku v13 constructs this Binder in its shell process. It has no network responsibilities.
+class Capture(private val context: Context) : ICapture.Stub() {
+    private var record: AudioRecord? = null
+
+    @SuppressLint("MissingPermission", "WrongConstant")
+    @Synchronized override fun start(): String {
+        stop()
+        return try {
+            val shell = object : ContextWrapper(context) {
+                override fun getPackageName() = "com.android.shell"
+                override fun getOpPackageName() = packageName
+                override fun getAttributionSource(): AttributionSource =
+                    AttributionSource.Builder(Process.myUid()).setPackageName(packageName).build()
+            }
+            val format = AudioFormat.Builder().setSampleRate(48000)
+                .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build()
+            val minimum = AudioRecord.getMinBufferSize(48000, format.channelMask, format.encoding)
+            check(minimum > 0) { "系统不支持 48 kHz 立体声" }
+            val input = AudioRecord.Builder().setContext(shell)
+                .setAudioSource(MediaRecorder.AudioSource.REMOTE_SUBMIX)
+                .setAudioFormat(format).setBufferSizeInBytes(maxOf(7680, minimum * 4)).build()
+            record = input
+            input.startRecording()
+            check(input.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "系统拒绝内录" }
+            ""
+        } catch (e: Exception) {
+            stop()
+            "REMOTE_SUBMIX 启动失败 · ${e.message ?: e.javaClass.simpleName}"
+        }
+    }
+
+    @Synchronized override fun readFrame(): ByteArray {
+        val input = checkNotNull(record)
+        val data = ByteArray(960)
+        val deadline = SystemClock.elapsedRealtime() + 1200
+        var size = 0
+        while (size < data.size) {
+            val n = input.read(data, size, data.size - size, AudioRecord.READ_NON_BLOCKING)
+            check(n >= 0) { "内录读取错误 $n" }
+            if (n == 0) {
+                check(SystemClock.elapsedRealtime() < deadline) { "内录无数据" }
+                SystemClock.sleep(1)
+            }
+            size += n
+        }
+        return data
+    }
+    @Synchronized override fun stop() {
+        val input = record ?: return
+        record = null
+        runCatching { input.stop() }
+        input.release()
+    }
+    override fun destroy() { stop(); exitProcess(0) }
+}
+
+class Encoder : AutoCloseable {
+    private external fun create(): Long
+    private external fun encode(handle: Long, data: ByteArray): ByteArray?
+    private external fun destroy(handle: Long)
+    private val handle = create().also { check(it != 0L) }
+    fun compress(data: ByteArray) = checkNotNull(encode(handle, data)) { "Opus 编码失败" }
+    override fun close() = destroy(handle)
+    companion object { init { System.loadLibrary("bridge") } }
+}
