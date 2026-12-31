@@ -2,7 +2,9 @@
 
 **一副耳机，同时听见手机和电脑。**
 
-[下载最新版本](https://github.com/zuo-qirun/AudioBridge/releases/latest) · [使用说明](#第一次使用) · [MIT 许可证](LICENSE) · [第三方许可](THIRD_PARTY_NOTICES.md)
+[下载最新版本](https://github.com/zuo-qirun/AudioBridge/releases/latest) · [30 秒宣传片](https://github.com/zuo-qirun/AudioBridge/releases/download/v0.2.0/AudioBridge.mp4) · [使用说明](#第一次使用) · [MIT 许可证](LICENSE) · [第三方许可](THIRD_PARTY_NOTICES.md)
+
+[![一副耳机，两路声音 · 点击下载 AudioBridge 宣传片](docs/launch.jpg)](https://github.com/zuo-qirun/AudioBridge/releases/download/v0.2.0/AudioBridge.mp4)
 
 > 正式版 APK 与开发调试版使用不同签名。若已安装调试版，请先停止流转。切换到正式版需要卸载调试版，会清除本机配对和应用偏好，之后需重新授权、配对并检查后台设置。继续使用旧版调试客户端也可连接 Windows 0.2.0。
 >
@@ -40,6 +42,8 @@
 - 手机每 500 ms 请求一次控制状态。约 3 秒收不到有效音频时电脑要求释放采集，失去连接后自动退避重试。手机被系统强制终止后需手动再次启动流转。HarmonyOS 4.2 若在后台几秒就断开，请在应用启动管理中仅针对 AudioBridge 切换为手动管理、允许后台运行，并检查该应用电池优化。
 
 ## 开发
+
+[宣传片源码与渲染说明](promo/README.md) 包含 Remotion 工程、演示素材和配乐。
 
 `build.ps1` 供本地开发，生成调试签名 APK 和未签名 Windows 包。发布签名在仓库外完成。自行分发时请使用自己的发布密钥并保留第三方许可。
 
