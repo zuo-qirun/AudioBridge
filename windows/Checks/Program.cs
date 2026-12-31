@@ -8,6 +8,24 @@ using Concentus;
 using Concentus.Enums;
 using NAudio.Wave;
 
+if (args is ["wifi", var serial, var phone, var pc, var dex, var apk, var duration, var profile, var trace])
+{
+    WifiChecks.Run(serial, phone, pc, dex, apk, duration, profile, trace);
+    return;
+}
+
+if (args is ["soak"])
+{
+    NetworkChecks.Soak();
+    return;
+}
+
+if (args is ["network", ..])
+{
+    NetworkChecks.Run(args[1..]);
+    return;
+}
+
 static void Expect(bool ok, string name)
 {
     if (!ok) throw new Exception("FAIL " + name);
@@ -43,6 +61,7 @@ try
         return;
     }
 
+    SignalChecks.Run();
     using var session = new StreamSession("fast");
     session.Audio.Gain = 1;
     byte[] data = new byte[960];
@@ -68,21 +87,21 @@ try
         for (int i = 0; i < 18; i++) burst.Offer(i, data);
         Expect(burst.Stats is { Length: 90, Target: 50, Resets: 0 }, "retain temporary backlog");
     }
-    using (var conceal = new AudioQueue("fast"))
+    using (var conceal = new AudioQueue("fast") { Gain = 1 })
     {
         var constant = new byte[960];
         for (int i = 0; i < constant.Length; i += 2) BinaryPrimitives.WriteInt16LittleEndian(constant.AsSpan(i), 1000);
         for (int i = 0; i < 7; i++) if (i != 3) conceal.Offer(i, constant);
         for (int i = 0; i < 4; i++) conceal.Read(read, 0, 960);
         Expect(BinaryPrimitives.ReadInt16LittleEndian(read) > 0 &&
-            BinaryPrimitives.ReadInt16LittleEndian(read.AsSpan(958)) == 0 && conceal.Stats.Resets == 0, "conceal isolated PCM gap");
+            BinaryPrimitives.ReadInt16LittleEndian(read.AsSpan(958)) > 990 && conceal.Stats is { Lost: 1, Resets: 0 }, "conceal isolated PCM gap");
         for (int i = 7; i < 4020; i++)
         {
             conceal.Offer(i, constant);
             conceal.Read(read, 0, 960);
-            if (i == 3900) Expect(conceal.Stats.Target == 35, "hold target through 19 seconds");
+            if (i == 1900) Expect(conceal.Stats.Target == 15, "isolated packet loss does not inflate the jitter buffer");
         }
-        Expect(conceal.Stats.Target == 30, "recover after 20 stable seconds");
+        Expect(conceal.Stats.Target == 15, "recover gradually after an isolated gap");
     }
     foreach (double speed in new[] { 1.0, .999, 1.001 })
     {
@@ -127,18 +146,34 @@ try
     if (devices.Count > 0)
     {
         using var silence = new AudioQueue("fast");
-        using var speaker = new Speaker(devices[0].Id, silence);
+        Expect(SharedRenderer.FillTarget(1056, 480, true, 0) == 576 &&
+            SharedRenderer.FillTarget(1056, 480, true, 1) == 1056 &&
+            SharedRenderer.FillTarget(1056, 480, false, 0) == 1056, "render margin and safe fallback");
+        using var speaker = new Speaker(snapshot.Resolve("")?.Id ?? devices[0].Id, silence);
         Thread.Sleep(250);
-        Expect(speaker.Running, "WASAPI shared playback / silence");
+        var render = speaker.Stats;
+        Console.WriteLine($"WASAPI: {render}");
+        Expect(speaker.Running && (render.Capacity == 0 || render is { Reads: > 1, Fill: > 0 }),
+            "WASAPI shared playback / silence");
     }
 
     const int checkPort = 48373;
     using var switched = new ManualResetEventSlim();
+    using var opening = new ManualResetEventSlim();
+    using var release = new ManualResetEventSlim();
+    int attempts = 0;
     using var receiver = new Receiver(id, (name, q) =>
     {
         if (name == "other") { Thread.Sleep(100); switched.Set(); }
+        if (name == "slow")
+        {
+            if (Interlocked.Increment(ref attempts) == 1) throw new IOException("test open failure");
+            opening.Set();
+            if (!release.Wait(8000)) throw new TimeoutException();
+        }
         return new Meter(q);
     }, checkPort);
+    receiver.Arrival = (_, _) => { };
     receiver.Start(false);
     id.EnablePairing();
     string code = id.PairingCode!;
@@ -153,11 +188,21 @@ try
         tls.Write(Encoding.ASCII.GetBytes(request + "\n"));
         return reader.ReadLine() ?? throw new IOException("No reply");
     }
+    static string AwaitPlay(Func<string, string> exchange)
+    {
+        for (int i = 0; i < 60; i++)
+        {
+            var result = exchange("PING 1");
+            if (result != "WAIT") return result;
+            Thread.Sleep(50);
+        }
+        throw new TimeoutException("No PLAY after device was ready");
+    }
     string token = Exchange($"AB1 {code} fast")[3..];
     Expect(token.Length == 64 && id.Login(code) == null, "single use");
     Expect(Exchange("PING 0") == "WAIT", "wait for device");
     receiver.Output = new("sink", true);
-    var play = Exchange("PING 1");
+    var play = AwaitPlay(Exchange);
     Expect(play.StartsWith("PLAY "), "start on connect");
     var k = Convert.FromHexString(play[5..]);
     using var udp = new UdpClient();
@@ -174,9 +219,49 @@ try
     receiver.Output = new("sink", false);
     Expect(Exchange("PING 2") == "WAIT" && !receiver.Streaming, "release on disconnect");
     receiver.Output = new("sink", true);
-    Expect(Exchange("PING 2") != play, "fresh key after resume");
+    var resumed = AwaitPlay(Exchange);
+    Expect(resumed.StartsWith("PLAY ") && resumed != play, "fresh key after resume");
     Thread.Sleep(3150);
     Expect(Exchange("PING 2") == "NOAUDIO", "UDP timeout");
+    Expect(SpinWait.SpinUntil(() => receiver.Peer == "", 2000), "release owner after audio timeout");
+    using var reconnect = new TcpClient("127.0.0.1", checkPort);
+    reconnect.ReceiveTimeout = 3500;
+    using var secure = new SslStream(reconnect.GetStream(), false, (_, cert, _, _) =>
+        cert?.GetCertHashString(HashAlgorithmName.SHA256) == id.Fingerprint);
+    secure.AuthenticateAsClient("AudioBridge");
+    using var replies = new StreamReader(secure, Encoding.ASCII);
+    string Retry(string request)
+    {
+        secure.Write(Encoding.ASCII.GetBytes(request + "\n"));
+        return replies.ReadLine() ?? throw new IOException("Reconnection failed");
+    }
+    receiver.Output = new("slow", true);
+    Expect(Retry($"AB1 {token} fast") == "OK " + token, "reconnect without pairing");
+    Expect(Retry("PING 0") == "WAIT" &&
+        SpinWait.SpinUntil(() => attempts >= 1, 1000), "failed initial open keeps phone playing locally");
+    for (int i = 0; i < 3 && !opening.IsSet; i++) Expect(Retry("PING 0") == "WAIT", "retry device startup");
+    Expect(opening.Wait(1000), "second endpoint attempt started");
+    for (int i = 0; i < 8; i++)
+    {
+        Thread.Sleep(500);
+        if (Retry("PING 1") != "WAIT" || receiver.Streaming) throw new Exception("early PLAY or disconnected");
+    }
+    Expect(attempts == 2, "slow open > 3.5 seconds keeps heartbeats and single pending device");
+    release.Set();
+    var recovered = AwaitPlay(Retry);
+    Expect(recovered.StartsWith("PLAY ") && recovered != resumed, "new audio session after slow open");
+    var fresh = Convert.FromHexString(recovered[5..]);
+    for (int i = 0; i < 12; i++)
+    {
+        var packet = Wrap(fresh, i, data);
+        udp.Send(packet, packet.Length, "127.0.0.1", checkPort);
+        Thread.Sleep(5);
+    }
+    Expect(SpinWait.SpinUntil(() => Retry("PING 1") == "LIVE" && receiver.Streaming, 2000),
+        "real queue read after reconnect");
+    var times = receiver.Counters.Split(',').TakeLast(3).Select(long.Parse).ToArray();
+    Expect(times[0] >= 3500 && times[1] >= times[0] && times[2] >= times[1],
+        "PLAY, authenticated packet and first playout tracked independently");
     using var reloaded = new Identity(folder.FullName);
     Expect(reloaded.Login(token) != null && reloaded.Fingerprint == id.Fingerprint, "persistent identity");
     reloaded.Forget();
@@ -219,4 +304,3 @@ sealed class Meter : IDisposable, IWaveProvider
         if (signal > 192000) Interlocked.Increment(ref Complete);
     }
 }
-

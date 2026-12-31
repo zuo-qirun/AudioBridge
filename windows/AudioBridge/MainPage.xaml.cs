@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -42,6 +44,8 @@ public sealed partial class MainPage : Page, IDisposable
             var ui = DispatcherQueue;
             monitor = new OutputMonitor(snapshot => ui.TryEnqueue(() => UpdateDevices(snapshot)));
             _ = WatchNetwork(receiver, lifetime.Token);
+            if (Environment.GetEnvironmentVariable("AUDIOBRIDGE_DIAGNOSTICS") == "1")
+                _ = Task.Run(() => RecordCounters(receiver, lifetime.Token));
             Volume.Value = settings.Volume;
             EnabledSwitch.IsOn = settings.Enabled;
             Volume.ValueChanged += (_, _) => Change();
@@ -58,6 +62,40 @@ public sealed partial class MainPage : Page, IDisposable
             Pair.IsEnabled = EnabledSwitch.IsEnabled = false;
             Dispose();
         }
+    }
+
+    // Explicitly enabled for local tests only. No audio, addresses or pairing data.
+    private async Task RecordCounters(Receiver server, CancellationToken token)
+    {
+        try
+        {
+            string file = Path.Combine(folder, $"timing-{DateTime.UtcNow:yyyyMMdd-HHmmss}");
+            using var writer = new StreamWriter(file + ".csv") { AutoFlush = true };
+            writer.WriteLine("utc,mode,rttMs,queueMs,targetMs,meanWaitMs,played,missing,late,resets,waitingMs,trimmed,wlan,session,capacityFrames,fillFrames,paddingFrames,emptyCallbacks,callbacks,acceptedUtc,playMs,firstPacketMs,firstReadMs");
+            using var packets = new StreamWriter(file + ".tsv");
+            var arrivals = new ConcurrentQueue<(long Session, long Sequence, long Time)>();
+            server.Arrival = (session, seq) =>
+            {
+                if (arrivals.Count < 4096) arrivals.Enqueue((session, seq, Stopwatch.GetTimestamp()));
+            };
+            long current = -1, origin = 0;
+            using var tick = new PeriodicTimer(TimeSpan.FromSeconds(1));
+            for (int i = 0; i < 3600 && await tick.WaitForNextTickAsync(token); i++)
+            {
+                string sample = server.Counters;
+                if (sample.Length > 0) writer.WriteLine($"{DateTime.UtcNow:O},{sample}");
+                while (arrivals.TryDequeue(out var p))
+                {
+                    if (p.Session != current) { current = p.Session; origin = p.Time; }
+                    double ms = (p.Time - origin) * 1000.0 / Stopwatch.Frequency;
+                    packets.WriteLine(FormattableString.Invariant($"{p.Sequence} {ms:F4} {p.Session}"));
+                }
+                packets.Flush();
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { Debug.WriteLine(ex); }
+        finally { server.Arrival = null; }
     }
 
     private void Change(bool persist = true)

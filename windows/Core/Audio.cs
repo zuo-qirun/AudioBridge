@@ -7,6 +7,7 @@ namespace AudioBridge;
 
 public sealed class StreamSession(string mode) : IDisposable
 {
+    internal Action<long>? OnArrival { get; init; }
     public readonly AudioQueue Audio = new(mode);
     public readonly byte[] Key = RandomNumberGenerator.GetBytes(32);
     public long LastPacket = Environment.TickCount64;
@@ -20,13 +21,14 @@ public sealed class StreamSession(string mode) : IDisposable
         Span<byte> iv = stackalloc byte[12];
         iv.Clear();
         packet[..8].CopyTo(iv[4..]);
-        var data = new byte[length];
+        Span<byte> data = stackalloc byte[length];
         try
         {
             cipher ??= new AesGcm(Key, 16);
             cipher.Decrypt(iv, packet[8..^16], packet[^16..], data);
         }
         catch (CryptographicException) { return false; }
+        OnArrival?.Invoke(sequence);
         if (!Audio.Offer(sequence, data)) return false;
         LastPacket = Environment.TickCount64;
         return true;
@@ -42,12 +44,17 @@ public record Endpoint(string Id, string Name)
 
 public sealed class Speaker : IDisposable
 {
-    readonly MMDeviceEnumerator devices = new();
-    readonly MMDevice device;
-    readonly WasapiOut output;
-    public bool Running => output.PlaybackState == PlaybackState.Playing;
+    readonly SharedRenderer? renderer;
+    readonly MMDeviceEnumerator? devices;
+    readonly MMDevice? device;
+    readonly WasapiOut? output;
+    internal RenderStats Stats => renderer?.Stats ?? default;
+    public bool Running => renderer?.Running ?? output?.PlaybackState == PlaybackState.Playing;
     public Speaker(string id, IWaveProvider source)
     {
+        try { renderer = new SharedRenderer(id, source); return; }
+        catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex); }
+        devices = new();
         try
         {
             device = devices.GetDevice(id);
@@ -63,5 +70,5 @@ public sealed class Speaker : IDisposable
             throw;
         }
     }
-    public void Dispose() { output.Dispose(); device.Dispose(); devices.Dispose(); }
+    public void Dispose() { renderer?.Dispose(); output?.Dispose(); device?.Dispose(); devices?.Dispose(); }
 }

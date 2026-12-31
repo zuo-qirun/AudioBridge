@@ -2,6 +2,7 @@ package dev.audiobridge
 
 import android.app.*
 import android.content.*
+import android.net.wifi.WifiManager
 import android.os.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import rikka.shizuku.Shizuku
@@ -26,7 +27,7 @@ fun Context.saved(): Target? = preferences().run {
 class BridgeService : Service(), ServiceConnection {
     private val service = CompletableFuture<ICapture>()
     private val args by lazy { Shizuku.UserServiceArgs(ComponentName(this, Capture::class.java))
-        .daemon(false).processNameSuffix("capture").version(1) }
+        .daemon(false).processNameSuffix("capture").version(2) }
     private val notifications by lazy { getSystemService(NotificationManager::class.java) }
     private val discovery by lazy { Discovery(this) }
     private var worker: Thread? = null
@@ -98,17 +99,19 @@ class BridgeService : Service(), ServiceConnection {
         var peak = 0
         var audible = 0
         try {
-            repeat(400) {
-                if (closing) throw InterruptedException()
-                val frame = capture.readFrame()
-                if (it < 50) return@repeat
-                var framePeak = 0
-                for (i in frame.indices step 2) {
-                    val sample = (frame[i].toInt() and 255) or (frame[i + 1].toInt() shl 8)
-                    framePeak = maxOf(framePeak, kotlin.math.abs(sample))
+            CaptureReader(capture).use { reader ->
+                repeat(400) {
+                    if (closing) throw InterruptedException()
+                    val frame = reader.next()
+                    if (it < 50) return@repeat
+                    var framePeak = 0
+                    for (i in frame.indices step 2) {
+                        val sample = (frame[i].toInt() and 255) or (frame[i + 1].toInt() shl 8)
+                        framePeak = maxOf(framePeak, kotlin.math.abs(sample))
+                    }
+                    peak = maxOf(peak, framePeak)
+                    if (framePeak > 0) audible++
                 }
-                peak = maxOf(peak, framePeak)
-                if (framePeak > 0) audible++
             }
         } finally { capture.stop() }
         return if (audible >= 20) Status(false, "内录有信号", "400 帧 · 峰值 $peak / 32768 · 已释放内录")
@@ -181,6 +184,12 @@ class BridgeService : Service(), ServiceConnection {
     }
 
     private inner class Sender(val capture: ICapture, host: String, mode: String, key: String) : AutoCloseable {
+        private fun wifiLock(type: Int) = runCatching {
+            applicationContext.getSystemService(WifiManager::class.java)
+                .createWifiLock(type, "AudioBridge:stream")
+                .apply { acquire() }
+        }.getOrNull()
+
         private val active = AtomicBoolean(true)
         @Volatile var failure: Throwable? = null
         @Volatile var count = 0L
@@ -188,27 +197,38 @@ class BridgeService : Service(), ServiceConnection {
         private val runner = thread(name = "BridgeAudio") {
             val wake = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AudioBridge:send")
             wake.setReferenceCounted(false)
+            val wifi = wifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY)
+            // Low latency mode requires an interactive screen. Pre-Android 14
+            // devices also have a separate performance lock for background audio.
+            @Suppress("DEPRECATION")
+            val background = if (Build.VERSION.SDK_INT < 34) wifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF) else null
             try {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
                 wake.acquire(30 * 60_000L)
                 val packets = PacketWriter(key)
                 val address = InetAddress.getByName(host)
                 DatagramSocket().use { udp ->
+                    runCatching { udp.trafficClass = 32 shl 2 } // DSCP CS4, best-effort hint for interactive media.
                     udp.connect(address, PORT)
                     (if (mode == "opus") Encoder() else null).use { encoder ->
                         if (!active.get() || closing) return@thread
                         val error = capture.start()
                         check(error.isEmpty()) { error }
-                        var quiet = 0
-                        while (active.get() && !closing) {
-                            val pcm = capture.readFrame()
-                            check(pcm.size == 960)
-                            quiet = if (pcm.all { it == 0.toByte() }) quiet + 1 else 0
-                            silent = quiet > 600
-                            val data = packets.wrap(encoder?.compress(pcm) ?: pcm)
-                            udp.send(DatagramPacket(data, data.size, address, PORT))
-                            count++
-                            if (count % 240000L == 0L) wake.acquire(30 * 60_000L)
+                        CaptureReader(capture).use { reader ->
+                            android.util.Log.i("AudioBridge", if (reader.shared) "PCM shared batch" else "PCM binder fallback")
+                            val buffer = ByteArray(1275 + 24)
+                            val packet = DatagramPacket(buffer, buffer.size, address, PORT)
+                            var quiet = 0
+                            while (active.get() && !closing) {
+                                val pcm = reader.next()
+                                check(pcm.size == FRAME_BYTES)
+                                quiet = if (pcm.all { it == 0.toByte() }) quiet + 1 else 0
+                                silent = quiet > 600
+                                packet.length = packets.wrapInto(encoder?.compress(pcm) ?: pcm, buffer)
+                                udp.send(packet)
+                                count++
+                                if (count % 240000L == 0L) wake.acquire(30 * 60_000L)
+                            }
                         }
                     }
                 }
@@ -216,6 +236,8 @@ class BridgeService : Service(), ServiceConnection {
             catch (e: LinkageError) { failure = e }
             finally {
                 runCatching { capture.stop() }
+                runCatching { background?.release() }
+                runCatching { wifi?.release() }
                 if (wake.isHeld) wake.release()
             }
         }

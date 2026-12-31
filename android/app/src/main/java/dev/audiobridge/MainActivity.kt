@@ -159,8 +159,8 @@ class MainActivity : ComponentActivity() {
                 }
                 Text(when (mode) {
                     "opus" -> "Opus · 128 kbps · 40 ms 起始缓冲 · 自适应"
-                    "hifi" -> "PCM · 48 kHz 立体声 · 50 ms 起始缓冲 · 自适应"
-                    else -> "PCM · 48 kHz 立体声 · 25 ms 起始缓冲 · 自适应"
+                    "hifi" -> "无损 PCM · 48 kHz 立体声 · 50 ms 起步，优先抗抖动"
+                    else -> "无损 PCM · 48 kHz 立体声 · 25 ms 起步，优先低延迟"
                 }, style = MaterialTheme.typography.bodyMedium)
                 if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
                 Button(onClick = { start(false) }, enabled = granted && (editing || paired != null),

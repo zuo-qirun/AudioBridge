@@ -2,6 +2,10 @@ package dev.audiobridge
 
 import org.junit.Assert.*
 import org.junit.Test
+import java.nio.ByteBuffer
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 class WireTest {
     @Test fun pairing() {
@@ -14,11 +18,41 @@ class WireTest {
     }
     @Test fun packets() {
         val writer = PacketWriter("BA".repeat(32))
-        val a = writer.wrap(ByteArray(960))
-        val b = writer.wrap(ByteArray(960))
-        assertEquals(984, a.size)
-        assertEquals(0, a[7].toInt())
-        assertEquals(1, b[7].toInt())
-        assertFalse(a.drop(8) == b.drop(8))
+        val buffer = ByteArray(1299)
+        val decoder = Cipher.getInstance("AES/GCM/NoPadding")
+        val key = SecretKeySpec("BA".repeat(32).unhex(), "AES")
+        repeat(300) { i ->
+            val plain = ByteArray(listOf(960, 87, 1275, 1)[i % 4]) { (i + it).toByte() }
+            val size = writer.wrapInto(plain, buffer)
+            assertEquals(plain.size + 24, size)
+            assertEquals(i.toLong(), ByteBuffer.wrap(buffer).long)
+            val iv = ByteBuffer.allocate(12).putInt(0).putLong(i.toLong()).array()
+            decoder.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+            assertArrayEquals(plain, decoder.doFinal(buffer, 8, size - 8))
+        }
+    }
+    @Test fun batchesPreserveEverySample() {
+        for (sizes in listOf(listOf(4096), listOf(4, 952, 8, 1920, 256, 8192, 4084))) {
+            val buffer = ByteBuffer.allocateDirect(BATCH_BYTES)
+            var offset = 0
+            var calls = 0
+            val reader = BatchReader(buffer.asReadOnlyBuffer()) {
+                val n = sizes[calls++ % sizes.size]
+                buffer.clear()
+                buffer.put(ByteArray(n) { ((offset + it) % 251).toByte() })
+                offset += n
+                n
+            }
+            repeat(640) { frame ->
+                assertArrayEquals(ByteArray(FRAME_BYTES) { ((frame * FRAME_BYTES + it) % 251).toByte() }, reader.next())
+            }
+            if (sizes.size == 1) assertEquals(150, calls)
+        }
+    }
+    @Test fun rejectBrokenBatch() {
+        for (size in listOf(-4, 0, 7, BATCH_BYTES + 4)) {
+            val reader = BatchReader(ByteBuffer.allocate(BATCH_BYTES)) { size }
+            assertThrows(IllegalStateException::class.java) { reader.next() }
+        }
     }
 }

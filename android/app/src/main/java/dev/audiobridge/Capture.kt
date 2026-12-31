@@ -8,12 +8,15 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Process
+import android.os.SharedMemory
 import android.os.SystemClock
+import java.nio.ByteBuffer
 import kotlin.system.exitProcess
 
 // Shizuku v13 constructs this Binder in its shell process. It has no network responsibilities.
 class Capture(private val context: Context) : ICapture.Stub() {
     private var record: AudioRecord? = null
+    private var shared: ByteBuffer? = null
 
     @SuppressLint("MissingPermission", "WrongConstant")
     @Synchronized override fun start(): String {
@@ -43,9 +46,31 @@ class Capture(private val context: Context) : ICapture.Stub() {
         }
     }
 
+    @Synchronized override fun attach(memory: SharedMemory) {
+        memory.use {
+            check(record != null && shared == null && it.size == BATCH_BYTES)
+            shared = it.mapReadWrite()
+        }
+    }
+
+    // A synchronous call hands ownership of the mapping to the writer until it
+    // returns. Drain what the HAL has ready, never wait for a whole batch.
+    @Synchronized override fun readBatch(): Int {
+        val input = checkNotNull(record)
+        val buffer = checkNotNull(shared)
+        val deadline = SystemClock.elapsedRealtime() + 1200
+        while (true) {
+            val n = input.read(buffer, buffer.capacity(), AudioRecord.READ_NON_BLOCKING)
+            check(n >= 0) { "内录读取错误 $n" }
+            if (n > 0) return n
+            check(SystemClock.elapsedRealtime() < deadline) { "内录无数据" }
+            SystemClock.sleep(1)
+        }
+    }
+
     @Synchronized override fun readFrame(): ByteArray {
         val input = checkNotNull(record)
-        val data = ByteArray(960)
+        val data = ByteArray(FRAME_BYTES)
         val deadline = SystemClock.elapsedRealtime() + 1200
         var size = 0
         while (size < data.size) {
@@ -60,12 +85,28 @@ class Capture(private val context: Context) : ICapture.Stub() {
         return data
     }
     @Synchronized override fun stop() {
+        shared?.let(SharedMemory::unmap)
+        shared = null
         val input = record ?: return
         record = null
         runCatching { input.stop() }
         input.release()
     }
     override fun destroy() { stop(); exitProcess(0) }
+}
+
+// Keep the original binder path for devices which cannot share a mapping.
+class CaptureReader(private val capture: ICapture) : AutoCloseable {
+    private val mapping = runCatching {
+        SharedMemory.create("AudioBridge-PCM", BATCH_BYTES).use { memory ->
+            capture.attach(memory)
+            memory.mapReadOnly()
+        }
+    }.getOrNull()
+    private val batches = mapping?.let { BatchReader(it, capture::readBatch) }
+    val shared get() = batches != null
+    fun next() = batches?.next() ?: capture.readFrame()
+    override fun close() { mapping?.let(SharedMemory::unmap) }
 }
 
 class Encoder : AutoCloseable {

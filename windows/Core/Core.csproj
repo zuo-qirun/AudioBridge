@@ -6,6 +6,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="Checks" />
     <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
     <PackageReference Include="Concentus" Version="2.2.2" />
     <PackageReference Include="Makaretu.Dns.Multicast" Version="0.27.0" />

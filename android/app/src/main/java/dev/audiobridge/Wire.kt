@@ -90,11 +90,13 @@ class PairingException : IOException("配对码无效或已过期，请重新配
 class PacketWriter(key: String) {
     private val secret = SecretKeySpec(key.unhex(), "AES")
     private val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    private val iv = ByteBuffer.allocate(12)
     private var sequence = 0L
-    fun wrap(frame: ByteArray): ByteArray {
-        require(frame.size in 1..1275)
-        val iv = ByteBuffer.allocate(12).putInt(0).putLong(sequence++).array()
-        cipher.init(Cipher.ENCRYPT_MODE, secret, GCMParameterSpec(128, iv))
-        return iv.copyOfRange(4, 12) + cipher.doFinal(frame)
+    fun wrapInto(frame: ByteArray, out: ByteArray): Int {
+        require(frame.size in 1..1275 && out.size >= frame.size + 24)
+        iv.putLong(4, sequence++)
+        cipher.init(Cipher.ENCRYPT_MODE, secret, GCMParameterSpec(128, iv.array()))
+        iv.array().copyInto(out, 0, 4, 12)
+        return 8 + cipher.doFinal(frame, 0, frame.size, out, 8)
     }
 }

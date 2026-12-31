@@ -32,8 +32,15 @@ internal sealed class Playback : IDisposable
     {
         this.audio = audio;
         open = factory ?? ((name, source) => new Speaker(name, source));
-        active = new Feed(this, id);
-        active.Player = open(id, active);
+        // Keep the common case within one PING, but never hold the phone's
+        // control connection hostage to a slow endpoint. Select polls readiness.
+        requested = id;
+        Task.Run(() => Replace(id)).Wait(150);
+    }
+
+    public RenderStats Stats
+    {
+        get { lock (gate) return (active?.Player as Speaker)?.Stats ?? default; }
     }
 
     public (bool Ready, string? Error) Select(string id)
