@@ -31,6 +31,33 @@ class WireTest {
             assertArrayEquals(plain, decoder.doFinal(buffer, 8, size - 8))
         }
     }
+    @Test fun readerMatchesWriter() {
+        val key = "CD".repeat(32)
+        val writer = PacketWriter(key)
+        val reader = PacketReader(key, opus = false)
+        val buffer = ByteArray(1299)
+        val plain = ByteArray(1275)
+        repeat(300) { i ->
+            val frame = ByteArray(960) { (i + it).toByte() }
+            val size = writer.wrapInto(frame, buffer)
+            assertEquals(i.toLong(), reader.open(buffer, size, plain))
+            assertArrayEquals(frame, plain.copyOf(960))
+        }
+        val size = writer.wrapInto(ByteArray(960), buffer)
+        buffer[size - 1] = (buffer[size - 1].toInt() xor 1).toByte()
+        assertEquals(-1L, reader.open(buffer, size, plain))
+        assertEquals(-1L, reader.open(buffer, size - 1, plain))
+        val sizeAgain = writer.wrapInto(ByteArray(960), buffer)
+        assertEquals(-1L, PacketReader("EF".repeat(32), false).open(buffer, sizeAgain, plain))
+        val opusReader = PacketReader(key, opus = true)
+        assertEquals(301L, opusReader.open(buffer, sizeAgain, plain))
+        val opus = PacketWriter(key)
+        val shortPacket = ByteArray(87)
+        val opusSize = opus.wrapInto(shortPacket, buffer)
+        assertEquals(-1L, reader.open(buffer, opusSize, plain))
+        assertEquals(0L, opusReader.open(buffer, opusSize, plain))
+        assertArrayEquals(shortPacket, plain.copyOf(87))
+    }
     @Test fun batchesPreserveEverySample() {
         for (sizes in listOf(listOf(4096), listOf(4, 952, 8, 1920, 256, 8192, 4084))) {
             val buffer = ByteBuffer.allocateDirect(BATCH_BYTES)

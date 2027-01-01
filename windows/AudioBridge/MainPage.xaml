@@ -23,15 +23,19 @@
                     <TextBlock x:Name="Stats" TextWrapping="Wrap" FontSize="13" Visibility="Collapsed"/>
                 </StackPanel>
             </Border>
-            <ComboBox x:Name="Devices" Header="声音输出" DisplayMemberPath="Name" PlaceholderText="正在读取播放设备…"
+            <ComboBox x:Name="Devices" Header="手机声音输出" DisplayMemberPath="Name" PlaceholderText="正在读取播放设备…"
                 HorizontalAlignment="Stretch" SelectionChanged="SelectDevice"/>
             <TextBlock x:Name="Hint" TextWrapping="Wrap"
                 Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="13" Margin="0,-7,0,0"/>
+            <ComboBox x:Name="Sources" Header="电脑音源" DisplayMemberPath="Name" PlaceholderText="正在读取播放设备…"
+                HorizontalAlignment="Stretch" SelectionChanged="SelectSource"/>
+            <TextBlock x:Name="CaptureHint" TextWrapping="Wrap"
+                Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="13" Margin="0,-7,0,0"/>
             <Grid>
-                <TextBlock Text="手机音量" VerticalAlignment="Center"/>
+                <TextBlock x:Name="VolumeLabel" Text="手机音量" VerticalAlignment="Center"/>
                 <TextBlock x:Name="Percent" HorizontalAlignment="Right"/>
             </Grid>
-            <Slider x:Name="Volume" Minimum="0" Maximum="100" Margin="0,-9,0,0" AutomationProperties.Name="手机音量"/>
+            <Slider x:Name="Volume" Minimum="0" Maximum="100" Margin="0,-9,0,0" AutomationProperties.Name="流转音量"/>
             <Grid ColumnSpacing="12">
                 <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                 <Button x:Name="Pair" Style="{StaticResource AccentButtonStyle}" Click="ShowPair" Content="配对手机" HorizontalAlignment="Stretch"/>

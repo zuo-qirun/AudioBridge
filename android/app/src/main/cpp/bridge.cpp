@@ -28,3 +28,34 @@ extern "C" JNIEXPORT void JNICALL
 Java_dev_audiobridge_Encoder_destroy(JNIEnv *, jobject, jlong handle) {
     opus_encoder_destroy(reinterpret_cast<OpusEncoder *>(handle));
 }
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_dev_audiobridge_Decoder_create(JNIEnv *, jobject) {
+    int error;
+    auto dec = opus_decoder_create(48000, 2, &error);
+    return dec ? reinterpret_cast<jlong>(dec) : 0;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_audiobridge_Decoder_nativeDecode(JNIEnv *env, jobject, jlong handle, jbyteArray packet,
+        jint offset, jint length, jshortArray pcm) {
+    if (!handle || length < 0 || length > 1275 || env->GetArrayLength(pcm) < 480) return -1;
+    opus_int16 samples[480];
+    jbyte buf[1275];
+    const unsigned char *data = nullptr;
+    if (length > 0) {
+        if (!packet || offset < 0 || env->GetArrayLength(packet) < offset + length) return -1;
+        env->GetByteArrayRegion(packet, offset, length, buf);
+        data = reinterpret_cast<const unsigned char *>(buf);
+    }
+    // A zero length asks libopus for packet loss concealment.
+    int n = opus_decode(reinterpret_cast<OpusDecoder *>(handle), data, length, samples, 240, 0);
+    if (n <= 0) return -1;
+    env->SetShortArrayRegion(pcm, 0, n * 2, samples);
+    return n;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_dev_audiobridge_Decoder_destroy(JNIEnv *, jobject, jlong handle) {
+    opus_decoder_destroy(reinterpret_cast<OpusDecoder *>(handle));
+}

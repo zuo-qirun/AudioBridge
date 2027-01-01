@@ -5,35 +5,72 @@ using NAudio.CoreAudioApi;
 
 namespace AudioBridge;
 
-public sealed class StreamSession(string mode) : IDisposable
+public sealed class PacketCodec(string mode, byte[] key) : IDisposable
 {
-    internal Action<long>? OnArrival { get; init; }
-    public readonly AudioQueue Audio = new(mode);
-    public readonly byte[] Key = RandomNumberGenerator.GetBytes(32);
-    public long LastPacket = Environment.TickCount64;
+    public const int MaxPayload = 1275;
+    const int Header = 8, Tag = 16;
+    readonly bool opus = mode == "opus";
     AesGcm? cipher;
-    public bool Accept(ReadOnlySpan<byte> packet)
+    public int Seal(long sequence, ReadOnlySpan<byte> payload, Span<byte> packet)
     {
-        int length = packet.Length - 24;
-        if (length is < 1 or > 1275 || (mode != "opus" && length != AudioQueue.FrameSize)) return false;
-        long sequence = BinaryPrimitives.ReadInt64BigEndian(packet);
-        if (sequence < 0 || sequence >= long.MaxValue - 100) return false;
+        if (sequence < 0 || sequence >= long.MaxValue - 100 || payload.Length is < 1 or > MaxPayload ||
+            (!opus && payload.Length != AudioQueue.FrameSize) || packet.Length < payload.Length + Header + Tag)
+            throw new ArgumentException("Invalid audio packet");
+        BinaryPrimitives.WriteInt64BigEndian(packet, sequence);
         Span<byte> iv = stackalloc byte[12];
         iv.Clear();
-        packet[..8].CopyTo(iv[4..]);
-        Span<byte> data = stackalloc byte[length];
+        packet[..Header].CopyTo(iv[4..]);
+        cipher ??= new AesGcm(key, Tag);
+        cipher.Encrypt(iv, payload, packet.Slice(Header, payload.Length), packet.Slice(Header + payload.Length, Tag));
+        return payload.Length + Header + Tag;
+    }
+    public bool TryOpen(ReadOnlySpan<byte> packet, Span<byte> plain, out long sequence, out int length)
+    {
+        sequence = 0;
+        length = 0;
+        int size = packet.Length - Header - Tag;
+        if (size is < 1 or > MaxPayload || (!opus && size != AudioQueue.FrameSize) || plain.Length < size) return false;
+        long seq = BinaryPrimitives.ReadInt64BigEndian(packet);
+        if (seq < 0 || seq >= long.MaxValue - 100) return false;
+        Span<byte> iv = stackalloc byte[12];
+        iv.Clear();
+        packet[..Header].CopyTo(iv[4..]);
         try
         {
-            cipher ??= new AesGcm(Key, 16);
-            cipher.Decrypt(iv, packet[8..^16], packet[^16..], data);
+            cipher ??= new AesGcm(key, Tag);
+            cipher.Decrypt(iv, packet[Header..^Tag], packet[^Tag..], plain[..size]);
         }
         catch (CryptographicException) { return false; }
+        sequence = seq;
+        length = size;
+        return true;
+    }
+    public void Dispose() { cipher?.Dispose(); }
+}
+
+public sealed class StreamSession : IDisposable
+{
+    public StreamSession(string mode)
+    {
+        Audio = new(mode);
+        Key = RandomNumberGenerator.GetBytes(32);
+        codec = new PacketCodec(mode, Key);
+    }
+    internal Action<long>? OnArrival { get; init; }
+    public readonly AudioQueue Audio;
+    public readonly byte[] Key;
+    readonly PacketCodec codec;
+    public long LastPacket = Environment.TickCount64;
+    public bool Accept(ReadOnlySpan<byte> packet)
+    {
+        Span<byte> data = stackalloc byte[PacketCodec.MaxPayload];
+        if (!codec.TryOpen(packet, data, out long sequence, out int length)) return false;
         OnArrival?.Invoke(sequence);
-        if (!Audio.Offer(sequence, data)) return false;
+        if (!Audio.Offer(sequence, data[..length])) return false;
         LastPacket = Environment.TickCount64;
         return true;
     }
-    public void Dispose() { cipher?.Dispose(); Audio.Dispose(); }
+    public void Dispose() { codec.Dispose(); Audio.Dispose(); }
 }
 
 public record Endpoint(string Id, string Name)

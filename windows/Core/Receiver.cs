@@ -9,10 +9,13 @@ using Makaretu.Dns;
 namespace AudioBridge;
 
 public sealed record Route(string Id, bool Active);
-public sealed class Receiver(Identity identity, Func<string, NAudio.Wave.IWaveProvider, IDisposable>? playback = null, int port = Receiver.Port) : IDisposable
+public sealed class Receiver(Identity identity, Func<string, NAudio.Wave.IWaveProvider, IDisposable>? playback = null,
+    int port = Receiver.Port, Func<string, FrameSink, ICaptureSource>? capture = null) : IDisposable
 {
     public const int Port = 48372;
     public volatile Route Output = new("", false);
+    public volatile Route Capture = new("", false);
+    public volatile bool Sending;
     public volatile float Gain = .7f;
     public volatile string State = "等待手机连接";
     public volatile string Discovery = "";
@@ -73,6 +76,8 @@ public sealed class Receiver(Identity identity, Func<string, NAudio.Wave.IWavePr
         listener.Start();
         udp = new UdpClient(new IPEndPoint(IPAddress.Any, port));
         udp.Client.ReceiveBufferSize = 256 * 1024;
+        try { udp.Client.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.TypeOfService, 0x80); }
+        catch (SocketException) { } // CS4 hint for the computer-to-phone direction; best effort.
         _ = Task.Run(AcceptClients);
         _ = Task.Run(AudioLoop);
         if (advertise) Announce(Addresses());
@@ -131,6 +136,27 @@ public sealed class Receiver(Identity identity, Func<string, NAudio.Wave.IWavePr
         Playback? player = null;
         StreamSession? session = null;
         Task<WifiStreaming?>? wifi = null;
+        Sender? sender = null;
+        string senderRoute = "";
+        bool senderStarted = false;
+        IPEndPoint? target = null;
+        var phone = ((IPEndPoint)client.Client.RemoteEndPoint!).Address;
+        bool Transmit(ReadOnlyMemory<byte> packet)
+        {
+            var endpoint = target;
+            if (endpoint == null) return false;
+            try { return udp!.Client.SendTo(packet.Span, SocketFlags.None, endpoint) == packet.Length; }
+            catch (SocketException) { return false; }
+            catch (ObjectDisposedException) { return false; }
+        }
+        void StopSender()
+        {
+            var old = sender;
+            sender = null;
+            senderRoute = "";
+            senderStarted = false;
+            try { old?.Dispose(); } catch { }
+        }
         void StopAudio()
         {
             lock (gate)
@@ -176,77 +202,152 @@ public sealed class Receiver(Identity identity, Func<string, NAudio.Wave.IWavePr
             }
             if (token == null) { Send("DENIED"); return; }
             Send("OK " + token);
+            string? role = null;
             while (!shutdown.IsCancellationRequested)
             {
                 var command = ReadLine(tls);
-                if (!command.StartsWith("PING ", StringComparison.Ordinal) ||
-                    !int.TryParse(command[5..], out int rtt) || rtt < 0) break;
-                var route = Output;
-                if (!route.Active)
+                if (command.StartsWith("PING ", StringComparison.Ordinal))
                 {
-                    Streaming = false;
-                    Send("WAIT");
-                    if (session != null) StopAudio();
-                    State = "手机已连接，等待输出设备";
-                    continue;
-                }
-                if (session == null)
-                {
-                    long id = ++sessionId;
-                    session = new StreamSession(hello[2]) { OnArrival = seq => Arrival?.Invoke(id, seq) };
-                    session.Audio.Gain = Gain;
-                    var local = ((IPEndPoint)client.Client.LocalEndPoint!).Address;
-                    wifi = Task.Run(() => WifiStreaming.TryStart(local));
-                    player = new Playback(route.Id, session.Audio, playback);
-                }
-                var (ready, failure) = player!.Select(route.Id);
-                if (failure != null)
-                {
-                    State = (current == null ? "无法启动播放 · " : "切换失败 · ") + failure;
-                    Send("WAIT");
-                    StopAudio();
-                    continue;
-                }
-                if (current == null)
-                {
-                    if (!ready || Output != route)
+                    if (role == "recv" || !int.TryParse(command[5..], out int rtt) || rtt < 0) break;
+                    role = "send";
+                    var route = Output;
+                    if (!route.Active)
                     {
-                        State = "正在准备输出设备";
+                        Streaming = false;
+                        Send("WAIT");
+                        if (session != null) StopAudio();
+                        State = "手机已连接，等待输出设备";
+                        continue;
+                    }
+                    if (session == null)
+                    {
+                        long id = ++sessionId;
+                        session = new StreamSession(hello[2]) { OnArrival = seq => Arrival?.Invoke(id, seq) };
+                        session.Audio.Gain = Gain;
+                        var local = ((IPEndPoint)client.Client.LocalEndPoint!).Address;
+                        wifi = Task.Run(() => WifiStreaming.TryStart(local));
+                        player = new Playback(route.Id, session.Audio, playback);
+                    }
+                    var (ready, failure) = player!.Select(route.Id);
+                    if (failure != null)
+                    {
+                        State = (current == null ? "无法启动播放 · " : "切换失败 · ") + failure;
+                        Send("WAIT");
+                        StopAudio();
+                        continue;
+                    }
+                    if (current == null)
+                    {
+                        if (!ready || Output != route)
+                        {
+                            State = "正在准备输出设备";
+                            Send("WAIT");
+                            continue;
+                        }
+                        // The UDP timeout starts when the phone can actually send,
+                        // even if opening the device took multiple heartbeats.
+                        session.Audio.Gain = Gain;
+                        session.LastPacket = Environment.TickCount64;
+                        lock (gate) current = session;
+                        State = "等待音频数据";
+                        playMs = ElapsedMs(Stopwatch.GetTimestamp());
+                        Send("PLAY " + Convert.ToHexString(session.Key));
+                        continue;
+                    }
+                    var active = session;
+                    if (Environment.TickCount64 - active.LastPacket > 3000)
+                    {
+                        exitState = "未收到音频，请检查 UDP 48372 和防火墙";
+                        Send("NOAUDIO");
+                        break;
+                    }
+                    active.Audio.Gain = Gain;
+                    var s = active.Audio.Stats;
+                    var recovery = active.Audio.Recovery;
+                    var render = player.Stats;
+                    Streaming = s.Played > 0;
+                    if (!ready) State = "正在切换输出";
+                    else if (Streaming) State = "正在播放 · " + (hello[2] == "opus" ? "Opus" : "PCM") + " 48 kHz · 自适应";
+                    Metrics = $"往返 {rtt} ms    队列 {s.Length} / {s.Target} ms    平均排队 {recovery.MeanWaitMs:F1} ms\n" +
+                        $"缺帧 {(s.Played == 0 ? 0 : (double)s.Lost / s.Played):P2}    迟到 {s.Late}    重缓冲 {s.Resets}    等待恢复 {recovery.WaitingMs} ms";
+                    if (Arrival != null)
+                    {
+                        var startup = active.Audio.Startup;
+                        bool streamingMode = wifi is { IsCompletedSuccessfully: true, Result: not null };
+                        Counters = FormattableString.Invariant($"{hello[2]},{rtt},{s.Length},{s.Target},{recovery.MeanWaitMs:F2},{s.Played},{s.Lost},{s.Late},{s.Resets},{recovery.WaitingMs},{recovery.Trimmed},{streamingMode},{sessionId},{render.Capacity},{render.Fill},{render.Padding},{render.Empty},{render.Reads},{acceptedUtc:O},{playMs},{ElapsedMs(startup.Packet)},{ElapsedMs(startup.Read)}");
+                    }
+                    Send("LIVE");
+                    continue;
+                }
+                if (!command.StartsWith("RECV ", StringComparison.Ordinal)) break;
+                if (role == "send") break;
+                role = "recv";
+                var fields = command.Split(' ');
+                if (fields.Length != 4 || !int.TryParse(fields[1], out int recvPort) || recvPort is < 1 or > 65535 ||
+                    !int.TryParse(fields[2], out int latency) || latency < 0 || fields[3] is not ("0" or "1")) break;
+                bool starved = fields[3] == "1";
+                target = new IPEndPoint(phone, recvPort);
+                Sending = true;
+                var source = Capture;
+                if (!source.Active)
+                {
+                    Sending = false;
+                    StopAudio();
+                    StopSender();
+                    State = "手机已连接，等待电脑音源";
+                    Send("WAIT");
+                    continue;
+                }
+                if (sender == null || senderRoute != source.Id)
+                {
+                    StopAudio();
+                    StopSender();
+                    senderRoute = source.Id;
+                    try { sender = new Sender(source.Id, hello[2], Transmit, capture); }
+                    catch (Exception ex)
+                    {
+                        Sending = false;
+                        State = "无法启动电脑音源 · " + ex.Message;
                         Send("WAIT");
                         continue;
                     }
-                    // The UDP timeout starts when the phone can actually send,
-                    // even if opening the device took multiple heartbeats.
-                    session.Audio.Gain = Gain;
-                    session.LastPacket = Environment.TickCount64;
-                    lock (gate) current = session;
-                    State = "等待音频数据";
-                    playMs = ElapsedMs(Stopwatch.GetTimestamp());
-                    Send("PLAY " + Convert.ToHexString(session.Key));
+                }
+                sender.Gain = Gain;
+                var (sourceReady, sourceFailure) = sender.Poll();
+                if (sourceFailure != null)
+                {
+                    Sending = false;
+                    State = "无法采集电脑声音 · " + sourceFailure;
+                    StopAudio();
+                    StopSender();
+                    Send("WAIT");
                     continue;
                 }
-                var active = session;
-                if (Environment.TickCount64 - active.LastPacket > 3000)
+                if (!sourceReady)
                 {
-                    exitState = "未收到音频，请检查 UDP 48372 和防火墙";
-                    Send("NOAUDIO");
-                    break;
+                    State = "正在准备电脑音源";
+                    Send("WAIT");
+                    continue;
                 }
-                active.Audio.Gain = Gain;
-                var s = active.Audio.Stats;
-                var recovery = active.Audio.Recovery;
-                var render = player.Stats;
-                Streaming = s.Played > 0;
-                if (!ready) State = "正在切换输出";
-                else if (Streaming) State = "正在播放 · " + (hello[2] == "opus" ? "Opus" : "PCM") + " 48 kHz · 自适应";
-                Metrics = $"往返 {rtt} ms    队列 {s.Length} / {s.Target} ms    平均排队 {recovery.MeanWaitMs:F1} ms\n" +
-                    $"缺帧 {(s.Played == 0 ? 0 : (double)s.Lost / s.Played):P2}    迟到 {s.Late}    重缓冲 {s.Resets}    等待恢复 {recovery.WaitingMs} ms";
-                if (Arrival != null)
+                if (!senderStarted)
                 {
-                    var startup = active.Audio.Startup;
-                    bool streamingMode = wifi is { IsCompletedSuccessfully: true, Result: not null };
-                    Counters = FormattableString.Invariant($"{hello[2]},{rtt},{s.Length},{s.Target},{recovery.MeanWaitMs:F2},{s.Played},{s.Lost},{s.Late},{s.Resets},{recovery.WaitingMs},{recovery.Trimmed},{streamingMode},{sessionId},{render.Capacity},{render.Fill},{render.Padding},{render.Empty},{render.Reads},{acceptedUtc:O},{playMs},{ElapsedMs(startup.Packet)},{ElapsedMs(startup.Read)}");
+                    senderStarted = true;
+                    sender.Start();
+                    if (wifi == null)
+                    {
+                        var local = ((IPEndPoint)client.Client.LocalEndPoint!).Address;
+                        wifi = Task.Run(() => WifiStreaming.TryStart(local));
+                    }
+                    State = "正在发送电脑声音";
+                    Send("SEND " + Convert.ToHexString(sender.Key));
+                    continue;
                 }
+                var sent = sender.Stats;
+                Streaming = sent.Sent > 0;
+                State = !Streaming ? "等待电脑声音数据" :
+                    starved ? "手机未收到音频，请检查 UDP 48372 和防火墙" :
+                    "正在发送电脑声音 · " + (hello[2] == "opus" ? "Opus" : "PCM") + " 48 kHz";
+                Metrics = $"往返 {latency} ms    已发送 {sent.Sent} 帧    采集 {sent.Captured} 帧    静音 {sent.Silent} 帧";
                 Send("LIVE");
             }
         }
@@ -254,6 +355,8 @@ public sealed class Receiver(Identity identity, Func<string, NAudio.Wave.IWavePr
         finally
         {
             StopAudio();
+            StopSender();
+            Sending = false;
             lock (gate)
                 if (owner == client) { owner = null; peerAddress = null; Peer = ""; State = exitState; }
             client.Dispose();
