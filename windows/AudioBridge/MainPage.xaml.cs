@@ -16,7 +16,8 @@ namespace AudioBridge;
 
 public sealed partial class MainPage : Page, IDisposable
 {
-    private record Settings(string Id = "", string Name = "", int Volume = 70, bool Enabled = true);
+    private record Settings(string Id = "", string Name = "", int Volume = 70, bool Enabled = true,
+        string CaptureId = "", string CaptureName = "");
     private readonly string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AudioBridge");
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(1) };
     private Settings settings = new();
@@ -155,11 +156,16 @@ public sealed partial class MainPage : Page, IDisposable
         var choices = snapshot.Devices.Prepend(new Endpoint("", "跟随系统默认输出")).ToList();
         if (settings.Id != "" && snapshot.Resolve(settings.Id) == null)
             choices.Add(new Endpoint(settings.Id, settings.Name + "（未连接）"));
+        var sources = snapshot.Devices.Prepend(new Endpoint("", "跟随系统默认输出")).ToList();
+        if (settings.CaptureId != "" && snapshot.Resolve(settings.CaptureId) == null)
+            sources.Add(new Endpoint(settings.CaptureId, settings.CaptureName + "（未连接）"));
         updating = true;
         try
         {
             Devices.ItemsSource = choices;
             Devices.SelectedItem = choices.First(d => d.Id == settings.Id);
+            Sources.ItemsSource = sources;
+            Sources.SelectedItem = sources.First(d => d.Id == settings.CaptureId);
         }
         finally { updating = false; }
         SetRoute();
@@ -171,15 +177,28 @@ public sealed partial class MainPage : Page, IDisposable
         if (receiver == null) return;
         var chosen = outputs?.Resolve(settings.Id);
         receiver.Output = new(chosen?.Id ?? "", settings.Enabled && chosen != null);
+        var source = outputs?.Resolve(settings.CaptureId);
+        receiver.Capture = new(source?.Id ?? "", settings.Enabled && source != null);
         string hint = settings.Id == ""
             ? $"当前输出 · {chosen?.Name ?? "暂无设备"}。耳机断开时可能切到电脑扬声器。"
             : "固定到所选设备，断开时手机恢复本地播放，重连后自动流转。";
         if (Hint.Text != hint) Hint.Text = hint;
+        string capture = settings.CaptureId == ""
+            ? $"当前音源 · {source?.Name ?? "暂无设备"}。采集该设备上所有应用的系统声音。"
+            : "固定采集所选设备，断开时手机停止播放，重连后自动恢复。";
+        if (CaptureHint.Text != capture) CaptureHint.Text = capture;
     }
     private void SelectDevice(object sender, SelectionChangedEventArgs e)
     {
         if (updating || Devices.SelectedItem is not Endpoint device || device.Id == settings.Id) return;
         settings = settings with { Id = device.Id, Name = device.Name };
+        Change();
+        Refresh();
+    }
+    private void SelectSource(object sender, SelectionChangedEventArgs e)
+    {
+        if (updating || Sources.SelectedItem is not Endpoint source || source.Id == settings.CaptureId) return;
+        settings = settings with { CaptureId = source.Id, CaptureName = source.Name };
         Change();
         Refresh();
     }
@@ -199,11 +218,12 @@ public sealed partial class MainPage : Page, IDisposable
     private void Refresh()
     {
         if (receiver == null || identity == null) return;
-        State.Text = !settings.Enabled ? "已暂停接收" : receiver.State;
+        State.Text = !settings.Enabled ? "已暂停流转" : receiver.State;
+        VolumeLabel.Text = receiver.Sending ? "电脑音量" : "手机音量";
         Detail.Text = outputs == null ? "正在读取播放设备…" :
-            !receiver.Output.Active && settings.Enabled ? "等待设备上线 · " + (settings.Id == "" ? "系统默认输出" : settings.Name) :
+            !settings.Enabled ? "电脑音频与手机音频均已暂停。手机音频送电脑和电脑音频送手机不能同时进行。" :
             receiver.Peer.Length > 0 ? "已连接 · " + receiver.Peer :
-            identity.Paired ? "已配对，请在手机上开始流转。" : "请在手机上打开 AudioBridge，扫描配对码。";
+            identity.Paired ? "已配对，请在手机上开始流转并选择方向。" : "请在手机上打开 AudioBridge，扫描配对码。";
         Stats.Text = receiver.Metrics;
         Stats.Visibility = Stats.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         Forget.IsEnabled = identity.Paired;

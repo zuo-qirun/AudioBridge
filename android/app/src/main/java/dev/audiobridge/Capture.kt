@@ -118,3 +118,14 @@ class Encoder : AutoCloseable {
     override fun close() = destroy(handle)
     companion object { init { System.loadLibrary("bridge") } }
 }
+
+class Decoder : AutoCloseable {
+    private external fun create(): Long
+    private external fun nativeDecode(handle: Long, packet: ByteArray, offset: Int, length: Int, pcm: ShortArray): Int
+    private external fun destroy(handle: Long)
+    private var handle = create().also { check(it != 0L) { "Opus 解码器创建失败" } }
+    fun decode(packet: ByteArray, offset: Int, length: Int, pcm: ShortArray): Boolean =
+        nativeDecode(handle, packet, offset, length, pcm) > 0
+    override fun close() { if (handle != 0L) { destroy(handle); handle = 0L } }
+    companion object { init { System.loadLibrary("bridge") } }
+}

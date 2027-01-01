@@ -31,7 +31,7 @@ internal sealed class SharedRenderer : IDisposable
         catch { Dispose(); throw; }
     }
 
-    static nint RegisterAudioThread()
+    internal static nint RegisterAudioThread()
     {
         try
         {
@@ -39,6 +39,11 @@ internal sealed class SharedRenderer : IDisposable
             return AvSetMmThreadCharacteristics("Audio", ref task);
         }
         catch (DllNotFoundException) { return 0; }
+    }
+
+    internal static void RevertAudioThread(nint handle)
+    {
+        if (handle != 0) AvRevertMmThreadCharacteristics(handle);
     }
 
     // Keep two milliseconds beyond one engine pass. A device that runs dry

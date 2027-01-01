@@ -1,5 +1,7 @@
 using AudioBridge;
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
+using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -262,12 +264,194 @@ try
     var times = receiver.Counters.Split(',').TakeLast(3).Select(long.Parse).ToArray();
     Expect(times[0] >= 3500 && times[1] >= times[0] && times[2] >= times[1],
         "PLAY, authenticated packet and first playout tracked independently");
+    {
+        const int reversePort = 48374;
+        var sources = new List<FakeCapture>();
+        Func<string, FrameSink, ICaptureSource> factory = (name, sink) =>
+        {
+            if (name == "broken") return new BrokenCapture();
+            var source = new FakeCapture(sink, name);
+            lock (sources) sources.Add(source);
+            return source;
+        };
+        FakeCapture Last() { lock (sources) return sources[^1]; }
+        using var reverse = new Receiver(id, playback: null, port: reversePort, capture: factory) { Gain = 1 };
+        reverse.Start(false);
+        using var reverseUdp = new UdpClient(0);
+        int reversePortPhone = ((IPEndPoint)reverseUdp.Client.LocalEndPoint!).Port;
+        reverseUdp.Client.ReceiveTimeout = 2000;
+        FakeCapture? final;
+        {
+            using var rtcp = new TcpClient("127.0.0.1", reversePort);
+            rtcp.ReceiveTimeout = 4000;
+            using var rtls = new SslStream(rtcp.GetStream(), false, (_, cert, _, _) =>
+                cert?.GetCertHashString(HashAlgorithmName.SHA256) == id.Fingerprint);
+            rtls.AuthenticateAsClient("AudioBridge");
+            using var rreader = new StreamReader(rtls, Encoding.ASCII);
+            string Ask(string request)
+            {
+                rtls.Write(Encoding.ASCII.GetBytes(request + "\n"));
+                return rreader.ReadLine() ?? throw new IOException("No reply");
+            }
+            Expect(Ask($"AB1 {token} fast") == "OK " + token, "reverse login");
+            Expect(Ask($"RECV {reversePortPhone} 1 0") == "WAIT", "reverse waits for computer source");
+            reverse.Capture = new("pc", true);
+            string send = "";
+            for (int i = 0; i < 80 && !send.StartsWith("SEND "); i++)
+            {
+                send = Ask($"RECV {reversePortPhone} {i} 0");
+                if (!send.StartsWith("SEND ")) Thread.Sleep(25);
+            }
+            Expect(send.StartsWith("SEND "), "reverse starts computer capture");
+            using var decode = new PacketCodec("fast", Convert.FromHexString(send[5..]));
+            var plain = new byte[1275];
+            int verified = 0;
+            long previous = -1;
+            while (verified < 12)
+            {
+                var from = new IPEndPoint(IPAddress.Any, 0);
+                var datagram = reverseUdp.Receive(ref from);
+                Expect(from.Port == reversePort && from.Address.Equals(IPAddress.Loopback), "reverse UDP from computer port");
+                bool ok = decode.TryOpen(datagram, plain, out long seq, out int length);
+                Expect(ok && length == 960 && seq > previous, "reverse packet authenticates and is fresh");
+                var samples = MemoryMarshal.Cast<byte, short>(plain.AsSpan(0, length));
+                Expect(samples.IndexOf((short)1234) >= 0 && samples.Length == 480, "reverse PCM carries captured samples");
+                previous = seq;
+                verified++;
+            }
+            Expect(Ask($"RECV {reversePortPhone} 2 1") == "LIVE" && reverse.Streaming && reverse.State.Contains("未收到音频"),
+                "reverse live and starved diagnosis");
+            Expect(Ask($"RECV {reversePortPhone} 2 0") == "LIVE" && !reverse.State.Contains("未收到音频"), "reverse resumes reporting");
+            var first = Last();
+            reverse.Capture = new("pc2", true);
+            string switchedResult = "";
+            for (int i = 0; i < 80 && !switchedResult.StartsWith("SEND "); i++)
+            {
+                switchedResult = Ask($"RECV {reversePortPhone} {i} 0");
+                if (!switchedResult.StartsWith("SEND ")) Thread.Sleep(25);
+            }
+            Expect(switchedResult.StartsWith("SEND ") && switchedResult != send && first.WaitDisposed(1500),
+                "switch computer source with fresh session key");
+            reverse.Capture = new("broken", true);
+            Expect(SpinWait.SpinUntil(() => { Ask($"RECV {reversePortPhone} 1 0"); return reverse.State.Contains("无法采集电脑声音"); }, 3000),
+                "capture failure returns to waiting");
+            Expect(!reverse.Streaming, "capture failure stops stream");
+            reverse.Capture = new("pc3", true);
+            string again = "";
+            for (int i = 0; i < 80 && !again.StartsWith("SEND "); i++)
+            {
+                again = Ask($"RECV {reversePortPhone} {i} 0");
+                if (!again.StartsWith("SEND ")) Thread.Sleep(25);
+            }
+            Expect(again.StartsWith("SEND "), "capture recovers");
+            final = Last();
+        }
+        Expect(final != null && final.WaitDisposed(2000), "disconnect stops computer capture");
+        Expect(SpinWait.SpinUntil(() => reverse.Peer == "", 2000), "reverse releases owner on disconnect");
+    }
+    {
+        const int opusPort = 48375;
+        using var reverse = new Receiver(id, playback: null, port: opusPort,
+            capture: (name, sink) => new FakeCapture(sink, name)) { Gain = 1 };
+        reverse.Capture = new("pc", true);
+        reverse.Start(false);
+        using var opusUdp = new UdpClient(0);
+        int opusUdpPort = ((IPEndPoint)opusUdp.Client.LocalEndPoint!).Port;
+        opusUdp.Client.ReceiveTimeout = 2000;
+        using var opusTcp = new TcpClient("127.0.0.1", opusPort);
+        opusTcp.ReceiveTimeout = 4000;
+        using var opusTls = new SslStream(opusTcp.GetStream(), false, (_, cert, _, _) =>
+            cert?.GetCertHashString(HashAlgorithmName.SHA256) == id.Fingerprint);
+        opusTls.AuthenticateAsClient("AudioBridge");
+        using var opusReader = new StreamReader(opusTls, Encoding.ASCII);
+        string AskOpus(string request)
+        {
+            opusTls.Write(Encoding.ASCII.GetBytes(request + "\n"));
+            return opusReader.ReadLine() ?? throw new IOException("No reply");
+        }
+        Expect(AskOpus($"AB1 {token} opus") == "OK " + token, "reverse opus login");
+        string send = "";
+        for (int i = 0; i < 80 && !send.StartsWith("SEND "); i++)
+        {
+            send = AskOpus($"RECV {opusUdpPort} {i} 0");
+            if (!send.StartsWith("SEND ")) Thread.Sleep(25);
+        }
+        Expect(send.StartsWith("SEND "), "reverse opus starts computer capture");
+        using var decode = new PacketCodec("opus", Convert.FromHexString(send[5..]));
+        using var decoder = OpusCodecFactory.CreateDecoder(48000, 2);
+        var plain = new byte[1275];
+        var pcm = new short[480];
+        bool audible = false;
+        for (int i = 0; i < 12; i++)
+        {
+            var from = new IPEndPoint(IPAddress.Any, 0);
+            var datagram = opusUdp.Receive(ref from);
+            Expect(decode.TryOpen(datagram, plain, out _, out int length), "reverse opus packet authenticates");
+            Expect(decoder.Decode(plain.AsSpan(0, length), pcm, 240, false) == 240, "reverse opus packet decodes");
+            if (pcm.Any(s => s != 0)) audible = true;
+        }
+        Expect(audible, "reverse opus carries captured signal");
+        Expect(AskOpus($"RECV {opusUdpPort} 1 0") == "LIVE" && reverse.Streaming, "reverse opus live");
+    }
+    using (var loopFrame = new ManualResetEventSlim())
+    {
+        long loopFrames = 0;
+        if (devices.Count > 0 && snapshot.Resolve("") is { } defaultDevice)
+        {
+            using var loop = new LoopbackCapture(defaultDevice.Id, _ => { if (Interlocked.Increment(ref loopFrames) == 20) loopFrame.Set(); });
+            Expect(loopFrame.Wait(3000) && loop.Running, "WASAPI loopback idle clock");
+            Expect(loop.Error == null, "WASAPI loopback reports no error");
+            Console.WriteLine($"Loopback: {loop.Stats}");
+        }
+    }
     using var reloaded = new Identity(folder.FullName);
     Expect(reloaded.Login(token) != null && reloaded.Fingerprint == id.Fingerprint, "persistent identity");
     reloaded.Forget();
     Expect(reloaded.Login(token) == null, "revocation");
 }
 finally { folder.Delete(true); }
+
+sealed class FakeCapture : ICaptureSource
+{
+    readonly Thread thread;
+    readonly FrameSink sink;
+    readonly ManualResetEventSlim disposed = new();
+    volatile bool stopping;
+    long captured;
+    public FakeCapture(FrameSink sink, string name)
+    {
+        this.sink = sink;
+        thread = new(() => Run()) { IsBackground = true, Name = "FakeCapture " + name };
+        thread.Start();
+    }
+    void Run()
+    {
+        var frame = new byte[960];
+        MemoryMarshal.Cast<byte, short>(frame.AsSpan()).Fill(1234);
+        while (!stopping)
+        {
+            sink(frame);
+            Interlocked.Increment(ref captured);
+            Thread.Sleep(5);
+        }
+    }
+    public CaptureStats Stats => new(Interlocked.Read(ref captured), 0);
+    public string? Error => null;
+    public bool WaitDisposed(int ms) => disposed.Wait(ms);
+    public void Dispose()
+    {
+        stopping = true;
+        thread.Join(1000);
+        disposed.Set();
+    }
+}
+
+sealed class BrokenCapture : ICaptureSource
+{
+    public CaptureStats Stats => default;
+    public string? Error => "测试电脑音源不可用";
+    public void Dispose() { }
+}
 
 sealed class Meter : IDisposable, IWaveProvider
 {

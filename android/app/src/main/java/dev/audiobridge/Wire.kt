@@ -100,3 +100,24 @@ class PacketWriter(key: String) {
         return 8 + cipher.doFinal(frame, 0, frame.size, out, 8)
     }
 }
+
+class PacketReader(key: String, private val opus: Boolean) {
+    private val secret = SecretKeySpec(key.unhex(), "AES")
+    private val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    private val iv = ByteArray(12)
+
+    // Authenticates and decrypts one UDP packet into out. Returns its sequence
+    // number, or -1 when the length, key or tag does not match.
+    fun open(packet: ByteArray, size: Int, out: ByteArray): Long {
+        val payload = size - 24
+        if (payload !in 1..1275 || (!opus && payload != FRAME_BYTES) || size > packet.size || out.size < payload) return -1
+        val sequence = ByteBuffer.wrap(packet, 0, 8).long
+        if (sequence < 0 || sequence >= Long.MAX_VALUE - 100) return -1
+        return try {
+            iv.fill(0)
+            System.arraycopy(packet, 0, iv, 4, 8)
+            cipher.init(Cipher.DECRYPT_MODE, secret, GCMParameterSpec(128, iv))
+            if (cipher.doFinal(packet, 8, size - 8, out, 0) == payload) sequence else -1
+        } catch (e: java.security.GeneralSecurityException) { -1 }
+    }
+}
