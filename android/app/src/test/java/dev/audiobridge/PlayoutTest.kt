@@ -7,6 +7,77 @@ import java.util.PriorityQueue
 import kotlin.math.sin
 
 class PlayoutTest {
+    @Test fun recoverFromIsolatedSpike() {
+        for (mode in listOf("fast", "hifi", "opus")) {
+            val delay = PlayoutDelay(mode)
+            delay.arrival(0, 0)
+            delay.arrival(10, 26)
+            delay.tick(200)
+            assertTrue(delay.target >= 13)
+            for (i in 2..14) delay.tick(i * 200L)
+            if (mode == "fast") assertEquals(7, delay.target) else assertTrue(delay.target >= 13)
+        }
+    }
+
+    @Test fun skipSparseBacklogAfterOutage() {
+        AudioQueue("fast").use { q ->
+            val silence = ByteArray(FRAME_BYTES)
+            val fresh = constant(1024)
+            val result = ByteArray(FRAME_BYTES)
+            repeat(5) { q.offer(it.toLong(), silence, silence.size) }
+            repeat(45) { q.read(result, 0, result.size) }
+            q.offer(5, silence, silence.size)
+            for (i in 25L..34L) q.offer(i, fresh, fresh.size)
+            q.read(result, 0, result.size)
+            assertEquals(1L, q.stats().trimmed)
+            assertEquals(1024, shortAt(result, 400).toInt())
+        }
+    }
+
+    @Test fun adjustDelayDuringPlayback() {
+        assertEquals(0, AudioQueue.normalizeTarget(-1))
+        assertEquals(10, AudioQueue.normalizeTarget(1))
+        assertEquals(20, AudioQueue.normalizeTarget(18))
+        assertEquals(300, AudioQueue.normalizeTarget(Int.MAX_VALUE))
+        AudioQueue("fast").use { q ->
+            fun offer(i: Int) = assertTrue(q.offer(i.toLong(), constant((1000 + i).toShort()), FRAME_BYTES))
+            val block = ByteArray(FRAME_BYTES)
+            fun read() = q.read(block, 0, block.size)
+            q.setTargetMs(300)
+            repeat(59) { offer(it) }
+            read()
+            assertEquals(0L, q.stats().played)
+            offer(59)
+            read()
+            assertEquals(1000, shortAt(block, 0).toInt())
+            q.setTargetMs(10)
+            read()
+            assertEquals(57L, q.stats().trimmed)
+            assertEquals(1058, shortAt(block, 400).toInt())
+            assertEquals(5, q.stats().lengthMs)
+            q.setTargetMs(25)
+            read()
+            assertTrue(block.all { it == 0.toByte() })
+            for (i in 60..63) offer(i)
+            repeat(9) { read() }
+            assertEquals(1L, q.stats().resets)
+            assertEquals(25, q.stats().targetMs)
+            q.setTargetMs(0)
+            assertTrue(q.stats().targetMs > 25)
+        }
+    }
+
+    @Test fun slowDeviceOpenSkipsStaleAudio() {
+        AudioQueue("fast").use { q ->
+            val block = ByteArray(FRAME_BYTES)
+            repeat(30) { assertTrue(q.offer(it.toLong(), constant((1000 + it).toShort()), block.size)) }
+            q.read(block, 0, block.size)
+            assertEquals(24L, q.stats().trimmed)
+            assertEquals(1024, shortAt(block, 400).toInt())
+            assertEquals(25, q.stats().lengthMs)
+        }
+    }
+
     private fun constant(value: Short) = ByteArray(FRAME_BYTES).also { b ->
         for (i in 0 until FRAME_BYTES step 2) {
             b[i] = (value.toInt() and 255).toByte()
@@ -29,7 +100,6 @@ class PlayoutTest {
 
     @Test fun concealIsolatedPcmGap() {
         AudioQueue("fast").use { q ->
-            q.gain = 1f
             val constant = constant(1000)
             val read = ByteArray(FRAME_BYTES)
             for (i in 0 until 7) if (i != 3) assertTrue(q.offer(i.toLong(), constant, constant.size))
@@ -50,7 +120,8 @@ class PlayoutTest {
     @Test fun receiveStateDecryptsIntoQueue() {
         val key = "12".repeat(32)
         val writer = PacketWriter(key)
-        val state = ReceiveState(key, "fast")
+        val volume = OutputVolume()
+        val state = ReceiveState(key, "fast", volume)
         try {
             val buffer = ByteArray(1299)
             val frame = constant(1000)
@@ -62,7 +133,22 @@ class PlayoutTest {
             val out = ByteArray(FRAME_BYTES)
             repeat(4) { state.queue.read(out, 0, out.size) }
             assertEquals(1000, shortAt(out, 0).toInt())
+            fun play(percent: Int, expected: Int) {
+                volume.percent = percent
+                repeat(40) {
+                    val size = writer.wrapInto(frame, buffer)
+                    assertTrue(state.accept(buffer, size))
+                    state.queue.read(out, 0, out.size)
+                }
+                assertEquals(expected, shortAt(out, 400).toInt())
+            }
+            play(50, 500)
+            play(300, 3000)
+            play(1000, 10000)
+            play(0, 0)
+            play(100, 1000)
             assertEquals(0L, state.queue.stats().lost)
+            assertEquals(0L, state.queue.stats().resets)
         } finally { state.close() }
     }
 
@@ -95,5 +181,25 @@ class PlayoutTest {
                 assertTrue(s.lengthMs in 10..85)
             }
         }
+    }
+
+    @Test fun dampsRecurringFastSpikesOnly() {
+        fun target(mode: String): Int {
+            val delay = PlayoutDelay(mode)
+            delay.arrival(0, 0)
+            var rendered = 0L
+            for (second in 0..100) {
+                rendered = second * 200L
+                delay.tick(rendered)
+                if (second % 12 == 5) delay.arrival(rendered - 10, rendered)
+            }
+            return delay.target
+        }
+        val fast = target("fast")
+        val hifi = target("hifi")
+        println("recurring spike target fast=$fast hifi=$hifi")
+        assertTrue(fast < hifi)
+        assertTrue(fast <= 9)
+        assertTrue(hifi >= 10)
     }
 }

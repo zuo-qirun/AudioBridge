@@ -39,6 +39,16 @@ internal sealed class PlayoutDelay
         transit += Math.Clamp(delta, -4, 4) / 100;
         int peak = (int)Math.Clamp(Math.Ceiling(delta - .4), 0, Limit);
         if (peak > 16) return;
+        // Fast mode trims the reserve for moderate spikes which already recur
+        // within the recent 18 s window (where the higher target would stay
+        // set for a full minute). Rare isolated stalls and Hi-fi/Opus keep the
+        // full peak so they remain lossless.
+        if (margin == 0 && peak is >= 8 and <= 10)
+        {
+            int recent = 0;
+            for (int i = 1; i <= 18; i++) recent = Math.Max(recent, peaks[(second + History - i) % History]);
+            if (recent >= 7) peak--;
+        }
         int slot = (int)(second % History);
         peaks[slot] = Math.Max(peaks[slot], peak);
     }
@@ -49,8 +59,12 @@ internal sealed class PlayoutDelay
         if (now == second) return;
         second = now;
         peaks[now % History] = 0;
-        int high = 0, runnerUp = 0, recent = 0;
-        for (int i = 1; i <= 18; i++) recent = Math.Max(recent, peaks[(now + History - i) % History]);
+        int high = 0, runnerUp = 0, recent = 0, shortPeak = 0;
+        for (int i = 1; i <= 18; i++)
+        {
+            recent = Math.Max(recent, peaks[(now + History - i) % History]);
+            if (i == 6) shortPeak = recent;
+        }
         foreach (var peak in peaks)
         {
             if (peak > high) { runnerUp = high; high = peak; }
@@ -59,9 +73,14 @@ internal sealed class PlayoutDelay
         // One long stall should not leave every subsequent packet 100 ms behind.
         // Recurrent spikes in distinct seconds justify a larger safety reserve.
         required = Math.Clamp(Math.Max(Math.Min(high, 11), Math.Min(recent, Math.Max(13, runnerUp))) + margin, floor, Limit);
+        // One extreme delay on an otherwise quiet link need not inflate the
+        // next minute. Keep the second-highest peak and at least 35 ms.
+        bool isolated = margin == 0 && high >= 15 && runnerUp <= 9 && shortPeak < high;
+        if (isolated) required = Math.Max(7, runnerUp);
         if (Target < required) Target = required;
         else if (margin > 0 && now < 16) return;
-        else if (Target > required && rendered - lastMiss >= 2000 && rendered - lastStep >= 600)
+        else if (Target > required && rendered - lastMiss >= (isolated ? 1000 : 2000) &&
+            rendered - lastStep >= (isolated ? 200 : 600))
         {
             Target--;
             lastStep = rendered;

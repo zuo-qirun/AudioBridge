@@ -132,7 +132,8 @@ public sealed class LoopbackCapture : ICaptureSource
                     bool isSilent = (flags & AudioClientBufferFlags.Silent) != 0;
                     if (isSilent)
                     {
-                        Silence(bytes);
+                        // Emit 16-bit stereo even when the mix format is float.
+                        Silence(framesRead * Channels * sizeof(short));
                     }
                     else if (float32Format)
                     {

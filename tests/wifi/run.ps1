@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory)][string] $PcIPv4,
     [ValidateRange(5, 900)][int] $Seconds = 180,
     [ValidateSet('steady','spikes','stalls')][string] $Profile = 'steady',
-    [string] $TraceFile
+    [string] $TraceFile,
+    [ValidateRange(0, 300)][int] $TargetMs = 0
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot/../..").Path
@@ -34,7 +35,7 @@ try {
     if ($LASTEXITCODE) { throw 'adb push failed' }
     adb -s $Serial shell chmod 444 $remote
     if ($LASTEXITCODE) { throw 'chmod failed' }
-    dotnet run --project "$root\windows\Checks" -c Release --no-build -- wifi $Serial $PhoneIPv4 $PcIPv4 $remote $apk $Seconds $Profile $TraceFile
+    dotnet run --project "$root\windows\Checks" -c Release --no-build -- wifi $Serial $PhoneIPv4 $PcIPv4 $remote $apk $Seconds $Profile $TraceFile $TargetMs
     if ($LASTEXITCODE) { throw 'Wi-Fi validation failed' }
     Write-Host "Trace saved to $TraceFile"
 } finally {

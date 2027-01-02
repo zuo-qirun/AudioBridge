@@ -10,41 +10,63 @@ namespace AudioBridge;
 public sealed class AudioQueue : IWaveProvider, IDisposable
 {
     public const int FrameSize = 960;
-    const int Pairs = 240, HardLimit = 40;
+    const int Pairs = 240, AutoLimit = 40, Capacity = 100;
+    public const int MinTargetMs = 10, MaxTargetMs = 300;
     public WaveFormat WaveFormat { get; } = new(48000, 16, 2);
     static readonly PacketResampler Shorter = new(Pairs - 1), Longer = new(Pairs + 1);
     static AudioQueue() { } // Precompute filters before starting WASAPI.
     readonly object gate = new();
-    readonly byte[] packets = new byte[HardLimit * 1275];
-    readonly int[] sizes = new int[HardLimit];
-    readonly long[] arrivals = new long[HardLimit];
+    readonly byte[] packets = new byte[Capacity * 1275];
+    readonly int[] sizes = new int[Capacity];
+    readonly long[] arrivals = new long[Capacity];
     readonly IOpusDecoder? decoder;
     readonly PlayoutDelay delay;
+    readonly bool fast;
     readonly double deadband;
     readonly PcmConcealer conceal = new();
     readonly short[] pcm = new short[Pairs * 2];
     readonly byte[] output = new byte[FrameSize + 4];
     long next, played, lost, late, resets, renderedBytes, waiting, trimmed, waitTicks;
     long firstArrival = -1;
-    long firstPacketTick, firstReadTick;
+    long firstPacketTick, firstReadTick, lastCallback;
     long lastResume = -400;
+    long newest = -1, catchUpUntil;
     int stalled;
     int readSize;
     int count, offset, length, consecutiveMisses, held;
-    bool primed, fadeIn, resuming;
+    bool primed, fadeIn, resuming, realign;
+    int manual;
+    int Target => manual == 0 ? delay.Target : manual;
     double depth, correction;
     public volatile float Gain = .7f;
 
     public AudioQueue(string mode)
     {
         delay = new(mode);
-        deadband = mode == "fast" ? .4 : .6;
+        fast = mode == "fast";
+        deadband = fast ? .4 : .6;
         if (mode == "opus") decoder = OpusCodecFactory.CreateDecoder(48000, 2);
     }
 
     public (int Length, int Target, long Played, long Lost, long Late, long Resets) Stats
     {
-        get { lock (gate) return (count * 5, delay.Target * 5, played, lost, late, resets); }
+        get { lock (gate) return (count * 5, Target * 5, played, lost, late, resets); }
+    }
+
+    public static int NormalizeTarget(int ms) => ms <= 0 ? 0 :
+        (Math.Clamp(ms, MinTargetMs, MaxTargetMs) + 2) / 5 * 5;
+
+    // Zero selects adaptive playout. Apply a new target on the audio thread:
+    // waiting for oscillator correction alone would take tens of seconds.
+    public void SetTargetMs(int ms)
+    {
+        int value = NormalizeTarget(ms) / 5;
+        lock (gate)
+        {
+            if (manual == value) return;
+            manual = value;
+            realign = firstArrival >= 0;
+        }
     }
 
     internal (long Packet, long Read) Startup
@@ -61,13 +83,13 @@ public sealed class AudioQueue : IWaveProvider, IDisposable
         }
     }
 
-    // All live slots belong to [next, next + HardLimit). Skip even very large
+    // All live slots belong to [next, next + Capacity). Skip even very large
     // discontinuities in bounded time and never alias a stale ring slot.
     void Advance(long to)
     {
         for (long s = next; s < to && count != 0; s++)
         {
-            int slot = (int)(s % HardLimit);
+            int slot = (int)(s % Capacity);
             if (sizes[slot] != 0) { count--; trimmed++; sizes[slot] = 0; }
         }
         next = to;
@@ -80,23 +102,25 @@ public sealed class AudioQueue : IWaveProvider, IDisposable
         lock (gate)
         {
             if (sequence < next) { late++; return false; }
-            if (sequence - next >= HardLimit)
+            int limit = manual == 0 ? AutoLimit : Capacity;
+            if (sequence - next >= limit)
             {
                 // During recovery the radio can deliver a long backlog all at
                 // once. Slide the window instead of cutting it to a random
                 // length depending on how many times it wrapped.
-                bool contiguous = resuming && count == HardLimit && sequence - next == HardLimit;
-                Advance(sequence - (contiguous ? HardLimit : delay.Target) + 1);
+                bool contiguous = resuming && count == limit && sequence - next == limit;
+                Advance(sequence - (contiguous ? limit : Target) + 1);
                 if (!resuming) resets++;
                 primed = false;
                 resuming = fadeIn = true;
                 conceal.Clear();
             }
-            int slot = (int)(sequence % HardLimit);
+            int slot = (int)(sequence % Capacity);
             if (sizes[slot] != 0) return false;
             packet.CopyTo(packets.AsSpan(slot * 1275));
             arrivals[slot] = Stopwatch.GetTimestamp();
             sizes[slot] = packet.Length;
+            newest = Math.Max(newest, sequence);
             count++;
             if (firstArrival < 0)
             {
@@ -115,8 +139,8 @@ public sealed class AudioQueue : IWaveProvider, IDisposable
         depth += (count - depth) / 100.0;
         // Reserve a packet for the second half of a 10 ms WASAPI read. On
         // consistently quiet links the adaptive controller needs less headroom.
-        double reserve = delay.Target <= 4 && readSize == 2 * FrameSize ? .6 : 1;
-        double error = delay.Target + reserve - depth;
+        double reserve = manual != 0 ? 0 : Target <= 5 && readSize <= 2 * FrameSize ? .25 : 1;
+        double error = Target + reserve - depth;
         if (Math.Abs(error) <= deadband) return Pairs;
         correction += Math.Clamp((error - deadband * Math.Sign(error)) * .45, -1, 1);
         int extra = (int)correction;
@@ -132,13 +156,37 @@ public sealed class AudioQueue : IWaveProvider, IDisposable
         // The jitter history and warm-up start at the first received packet.
         long rendered = firstArrival < 0 ? 0 : renderedBytes / FrameSize - firstArrival;
         delay.Tick(rendered);
+        // After a long outage packets may arrive in several sparse bursts.
+        // Counting only present slots can hide hundreds of ms of missing
+        // audio. For 100 ms after resuming, bound the sequence span too.
+        if (resuming && stalled >= 36 && count >= 2 && newest - next + 1 > count + 3)
+            catchUpUntil = rendered + 20;
+        if (fast && manual == 0 && rendered < catchUpUntil)
+        {
+            long live = newest + 1 - Math.Clamp(Target + 2, 10, 16);
+            if (next < live)
+            {
+                Advance(live);
+                fadeIn = true;
+                held = consecutiveMisses = 0;
+                conceal.Clear();
+                depth = count;
+            }
+        }
+        if (realign || (manual != 0 && count > Target + 6))
+        {
+            while (count > Target) Advance(next + 1);
+            primed = resuming = realign = false;
+            fadeIn = true;
+            conceal.Clear();
+        }
         if (!primed)
         {
             // A first 2048-pair HAL burst supplies only eight whole packets.
             // Leave room for the partial packet and callback quantization.
-            bool largeFirstBatch = !resuming && count >= delay.Target + 3 &&
+            bool largeFirstBatch = manual == 0 && !resuming && count >= Target + 3 &&
                 rendered < Math.Clamp(1 + readSize / FrameSize, 3, 5);
-            if (largeFirstBatch || count < (resuming ? 2 : delay.Target))
+            if (largeFirstBatch || count < (resuming && manual == 0 ? 2 : Target))
             {
                 if (resuming) { waiting++; stalled++; }
                 output.AsSpan().Clear();
@@ -149,13 +197,13 @@ public sealed class AudioQueue : IWaveProvider, IDisposable
                 // Retain a little more of a burst if several stalls occur
                 // within two seconds. After 350 ms of silence, skip stale
                 // audio and return close to the live edge immediately.
-                int keep = stalled >= 70 ? Math.Clamp(delay.Target, 14, 20) :
+                int keep = manual != 0 ? Target : stalled >= 70 ? Math.Clamp(Target, 14, 20) :
                     rendered - lastResume < 400 ? 35 : 26;
                 while (count > keep) Advance(next + 1);
                 lastResume = rendered;
                 stalled = 0;
             }
-            while (sizes[next % HardLimit] == 0) next++;
+            while (sizes[next % Capacity] == 0) next++;
             primed = true;
             resuming = false;
             depth = count;
@@ -167,12 +215,12 @@ public sealed class AudioQueue : IWaveProvider, IDisposable
         {
             // If a held packet really was lost, its time has already been
             // covered by concealment. Do not synthesize the same gap twice.
-            while (held > 0 && sizes[next % HardLimit] == 0) { next++; held--; }
+            while (held > 0 && sizes[next % Capacity] == 0) { next++; held--; }
             held = 0;
         }
 
         played++;
-        int slot = (int)(next % HardLimit);
+        int slot = (int)(next % Capacity);
         bool present = sizes[slot] != 0;
         var data = packets.AsSpan(slot * 1275, sizes[slot]);
         if (!present)
@@ -247,6 +295,14 @@ public sealed class AudioQueue : IWaveProvider, IDisposable
     {
         lock (gate)
         {
+            // A device switch can stall callbacks while UDP keeps arriving.
+            // Do not mistake a radio outage (callbacks still run) for this:
+            // its backlog may be needed to absorb more bursts.
+            long now = Stopwatch.GetTimestamp();
+            if (this.count > Target + 6 &&
+                Stopwatch.GetElapsedTime(Math.Max(lastCallback, firstPacketTick), now).TotalMilliseconds > 50)
+                realign = true;
+            lastCallback = now;
             readSize = count;
             int written = 0;
             while (written < count)

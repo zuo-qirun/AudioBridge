@@ -17,6 +17,9 @@ public sealed class Receiver(Identity identity, Func<string, NAudio.Wave.IWavePr
     public volatile Route Capture = new("", false);
     public volatile bool Sending;
     public volatile float Gain = .7f;
+    public const int MaxComputerVolume = 100;
+    public volatile int ComputerVolume = 100;
+    internal static float SenderGain(int percent) => Math.Clamp(percent, 0, MaxComputerVolume) / 100f;
     public volatile string State = "等待手机连接";
     public volatile string Discovery = "";
     public volatile string Metrics = "";
@@ -30,6 +33,18 @@ public sealed class Receiver(Identity identity, Func<string, NAudio.Wave.IWavePr
     readonly CancellationTokenSource shutdown = new();
     readonly SemaphoreSlim clients = new(6);
     readonly object gate = new();
+    int receiveTargetMs;
+    public int ReceiveTargetMs
+    {
+        set
+        {
+            lock (gate)
+            {
+                receiveTargetMs = AudioQueue.NormalizeTarget(value);
+                current?.Audio.SetTargetMs(receiveTargetMs);
+            }
+        }
+    }
     TcpClient? owner;
     IPAddress? peerAddress;
     StreamSession? current;
@@ -248,7 +263,11 @@ public sealed class Receiver(Identity identity, Func<string, NAudio.Wave.IWavePr
                         // even if opening the device took multiple heartbeats.
                         session.Audio.Gain = Gain;
                         session.LastPacket = Environment.TickCount64;
-                        lock (gate) current = session;
+                        lock (gate)
+                        {
+                            session.Audio.SetTargetMs(receiveTargetMs);
+                            current = session;
+                        }
                         State = "等待音频数据";
                         playMs = ElapsedMs(Stopwatch.GetTimestamp());
                         Send("PLAY " + Convert.ToHexString(session.Key));
@@ -267,9 +286,11 @@ public sealed class Receiver(Identity identity, Func<string, NAudio.Wave.IWavePr
                     var render = player.Stats;
                     Streaming = s.Played > 0;
                     if (!ready) State = "正在切换输出";
-                    else if (Streaming) State = "正在播放 · " + (hello[2] == "opus" ? "Opus" : "PCM") + " 48 kHz · 自适应";
+                    else if (Streaming) State = "正在播放 · " + (hello[2] == "opus" ? "Opus" : "PCM") + " 48 kHz" +
+                        (Volatile.Read(ref receiveTargetMs) == 0 ? " · 自动缓冲" : " · 手动缓冲");
                     Metrics = $"往返 {rtt} ms    队列 {s.Length} / {s.Target} ms    平均排队 {recovery.MeanWaitMs:F1} ms\n" +
-                        $"缺帧 {(s.Played == 0 ? 0 : (double)s.Lost / s.Played):P2}    迟到 {s.Late}    重缓冲 {s.Resets}    等待恢复 {recovery.WaitingMs} ms";
+                        $"缺帧 {(s.Played == 0 ? 0 : (double)s.Lost / s.Played):P2}    迟到 {s.Late}    重缓冲 {s.Resets}    等待恢复 {recovery.WaitingMs} ms    跳过 {recovery.Trimmed} 包" +
+                        (render.Capacity > 0 ? $"\n声卡目标填充 {render.Fill / 48.0:F1} ms    缓冲见底 {render.Empty}" : "");
                     if (Arrival != null)
                     {
                         var startup = active.Audio.Startup;
@@ -303,7 +324,7 @@ public sealed class Receiver(Identity identity, Func<string, NAudio.Wave.IWavePr
                     StopAudio();
                     StopSender();
                     senderRoute = source.Id;
-                    try { sender = new Sender(source.Id, hello[2], Transmit, capture); }
+                    try { sender = new Sender(source.Id, hello[2], Transmit, capture, () => SenderGain(ComputerVolume)); }
                     catch (Exception ex)
                     {
                         Sending = false;
@@ -312,7 +333,6 @@ public sealed class Receiver(Identity identity, Func<string, NAudio.Wave.IWavePr
                         continue;
                     }
                 }
-                sender.Gain = Gain;
                 var (sourceReady, sourceFailure) = sender.Poll();
                 if (sourceFailure != null)
                 {

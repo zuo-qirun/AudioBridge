@@ -53,6 +53,8 @@ public final class WifiProbe {
             if (!pc.equals(hello.getAddress()) || !args[3].equals(new String(hello.getData(), 0,
                     hello.getLength(), StandardCharsets.US_ASCII))) throw new IllegalStateException();
             socket.connect(pc, hello.getPort());
+            System.out.println("READY");
+            System.out.flush();
             try { socket.setTrafficClass(32 << 2); } catch (Exception ignored) {}
             byte[] bytes = new byte[984];
             DatagramPacket packet = new DatagramPacket(bytes, bytes.length, pc, hello.getPort());

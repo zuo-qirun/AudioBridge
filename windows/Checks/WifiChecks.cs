@@ -35,7 +35,7 @@ internal static class WifiChecks
     }
 
     public static void Run(string serial, string phone, string pc, string dex, string apk, string duration,
-        string profile, string trace)
+        string profile, string trace, int targetMs)
     {
         var remote = IPAddress.Parse(phone);
         var local = IPAddress.Parse(pc);
@@ -48,6 +48,7 @@ internal static class WifiChecks
         var initialization = Stopwatch.StartNew();
         using var file = new StreamWriter(new FileStream(trace, FileMode.CreateNew, FileAccess.Write, FileShare.Read));
         using var session = new StreamSession("fast");
+        session.Audio.SetTargetMs(targetMs);
         session.Audio.Gain = 1;
         var meter = new SilentMeter(session.Audio);
         var output = OutputSnapshot.Scan().Resolve("") ?? throw new Exception("No default output");
@@ -79,23 +80,37 @@ internal static class WifiChecks
             string? hello = process.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(15)).GetAwaiter().GetResult();
             if (hello == null || !hello.StartsWith("PORT ") || !int.TryParse(hello[5..], out int port))
                 throw new Exception("Phone test did not start");
-            socket.Connect(remote, port);
+            // As in Receiver.AudioLoop, authenticate packets from the paired
+            // address. A network translator may remap the client's UDP port.
+            var destination = new IPEndPoint(remote, port);
+            EndPoint source = new IPEndPoint(IPAddress.Any, 0);
             using var verify = new AesGcm(session.Key, 16);
             byte[] packet = new byte[2048], iv = new byte[12], plain = new byte[960];
             var seen = new bool[seconds * 200];
             int skippedByDesign = profile == "spikes" && seen.Length > 1189 ? 1 + (seen.Length - 1190) / 3023 : 0;
             int received = 0, accepted = 0, slow = 0, signalFrames = 0;
-            long start = Stopwatch.GetTimestamp();
+            long start = 0;
             double last = 0, max = 0;
             var stats = session.Audio.Stats;
             var recovery = session.Audio.Recovery;
             var rendering = speaker.Stats;
-            socket.Send(Encoding.ASCII.GetBytes(nonce));
+            // The first datagram can be lost while the mobile radio wakes up.
+            // Confirm the disposable probe has seen it before timing the run.
+            var ready = process.StandardOutput.ReadLineAsync();
+            for (int i = 0; i < 10; i++)
+            {
+                start = Stopwatch.GetTimestamp();
+                socket.SendTo(Encoding.ASCII.GetBytes(nonce), destination);
+                if (ready.Wait(250)) break;
+            }
+            if (!ready.IsCompletedSuccessfully || ready.Result != "READY")
+                throw new Exception("Phone did not acknowledge the UDP probe handshake");
             while (Stopwatch.GetElapsedTime(start).TotalSeconds < seconds + 5)
             {
                 int length;
-                try { length = socket.Receive(packet); }
+                try { length = socket.ReceiveFrom(packet, ref source); }
                 catch (SocketException ex) when (ex.SocketErrorCode == SocketError.TimedOut) { break; }
+                if (!((IPEndPoint)source).Address.Equals(remote)) continue;
                 double time = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
                 if (length != 984) throw new Exception("Wrong packet size");
                 long seq = BinaryPrimitives.ReadInt64BigEndian(packet);
@@ -103,6 +118,7 @@ internal static class WifiChecks
                 if (session.Accept(packet.AsSpan(0, length))) accepted++;
                 packet.AsSpan(0, 8).CopyTo(iv.AsSpan(4));
                 verify.Decrypt(iv, packet.AsSpan(8, 960), packet.AsSpan(968, 16), plain);
+                if (received == 0) Console.WriteLine($"Source port remapped: {!source.Equals(destination)}");
                 for (int i = 0; i < 240; i++)
                 {
                     int expected = 10000 + (int)((seq * 240 + i) & 8191);
@@ -133,14 +149,15 @@ internal static class WifiChecks
                 // Keep draining reordered data without counting the trailing silence.
                 if (seq == seen.Length - 1) socket.ReceiveTimeout = 1000;
             }
-            if (!process.WaitForExit(5000) || process.ExitCode != 0) throw new Exception("Phone test failed");
+            if (!process.WaitForExit(5000)) throw new Exception($"Phone still running after {received} packets");
+            if (process.ExitCode != 0) throw new Exception($"Phone test exited {process.ExitCode} after {received} packets");
             var response = process.StandardOutput.ReadLine()?.Split(' ');
             if (response is not ["SENT", var sent, "SKIPPED", var skipped]) throw new Exception("Missing sender report");
             if (int.Parse(sent) + int.Parse(skipped) != seen.Length || int.Parse(skipped) != skippedByDesign)
                 throw new Exception("Incomplete sender run");
             Console.WriteLine($"sent={sent} skipped={skipped} received={received} accepted={accepted} " +
                 $"network loss={int.Parse(sent) - received} longest={max:F1}ms gaps>40ms={slow} " +
-                $"wait={recovery.MeanWaitMs:F1}ms resets={stats.Resets} missing={stats.Lost} late={stats.Late} " +
+                $"target={stats.Target}ms wait={recovery.MeanWaitMs:F1}ms resets={stats.Resets} missing={stats.Lost} late={stats.Late} " +
                 $"waiting={recovery.WaitingMs}ms trimmed={recovery.Trimmed} signal={signalFrames} unbalanced={meter.Unbalanced} render={rendering}");
             if (received < int.Parse(sent) * .95 || signalFrames < seconds * 48000 * .9 ||
                 meter.Unbalanced != 0 || !speaker.Running) throw new Exception("Unstable test or broken stereo path");

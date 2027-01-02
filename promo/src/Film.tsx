@@ -154,8 +154,9 @@ const Phone = () => {
   );
 };
 
-const Screen = ({ animate = true }: { animate?: boolean }) => {
-  const f = useCurrentFrame();
+export const Screen = ({ animate = true, time }: { animate?: boolean; time?: number }) => {
+  const frame = useCurrentFrame();
+  const f = time ?? frame;
   const gain = 0.39 + 0.31 * ease((f - 56) / 56);
   return (
     <div

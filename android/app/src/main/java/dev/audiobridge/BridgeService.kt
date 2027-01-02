@@ -23,6 +23,8 @@ data class Status(val running: Boolean = false, val text: String = "尚未连接
 val status = MutableStateFlow(Status())
 
 fun Context.preferences() = getSharedPreferences("bridge", Context.MODE_PRIVATE)
+fun Context.receiveTargetMs() = AudioQueue.normalizeTarget(preferences().getInt("receiveTargetMs", 0))
+internal fun SharedPreferences.outputPercent() = getInt(OutputVolume.Key, 100).coerceIn(0, OutputVolume.MaxPercent)
 fun Context.saved(): Target? = preferences().run {
     runCatching { Target(getString("host", "")!!, getString("pin", "")!!, getString("secret", "")!!) }.getOrNull()
 }
@@ -213,17 +215,36 @@ class BridgeService : Service(), ServiceConnection {
         }
     }
 
+    private fun wifiLock(type: Int) = runCatching {
+        applicationContext.getSystemService(WifiManager::class.java)
+            .createWifiLock(type, "AudioBridge:stream")
+            .apply { acquire() }
+    }.getOrNull()
+
     private fun receiveSession(control: Control, host: String, mode: String) {
+        val peer = InetSocketAddress(InetAddress.getByName(host), PORT)
         val socket = DatagramSocket(null).apply {
             bind(InetSocketAddress(0))
             receiveBufferSize = 256 * 1024
             soTimeout = 200
-            connect(InetAddress.getByName(host), PORT)
         }
-        val receiver = MobileReceiver(socket, mode)
+        val wake = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AudioBridge:recv")
+        wake.setReferenceCounted(false)
+        wake.acquire()
+        val wifi = wifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY)
+        @Suppress("DEPRECATION")
+        val background = if (Build.VERSION.SDK_INT < 34) wifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF) else null
+        val prefs = preferences()
+        val volume = OutputVolume()
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { settings, key ->
+            if (key == OutputVolume.Key) volume.percent = settings.outputPercent()
+        }
+        val receiver = MobileReceiver(socket, mode, peer, volume)
         var rtt = 0L
         var answered = false
         try {
+            prefs.registerOnSharedPreferenceChangeListener(listener)
+            volume.percent = prefs.outputPercent()
             while (!stopped) {
                 receiver.failure?.let { throw IllegalStateException("音频播放中止 · ${it.message}") }
                 val start = SystemClock.elapsedRealtime()
@@ -241,21 +262,29 @@ class BridgeService : Service(), ServiceConnection {
                         report("已连接 · 等待电脑音源", "电脑音源就绪后自动播放")
                     }
                     answer.startsWith("SEND ") && answer.length == 69 -> {
-                        receiver.select(answer.substring(5))
+                        receiver.select(answer.substring(5), receiveTargetMs())
                         report("正在启动播放", host)
                     }
                     answer == "LIVE" -> {
+                        receiver.setTargetMs(receiveTargetMs())
                         val stats = receiver.snapshot()
                         val silent = if (receiver.starved) " · 未收到音频" else ""
-                        report("正在流转", "$host · 往返 $rtt ms · 队列 ${stats?.lengthMs ?: 0} / ${stats?.targetMs ?: 0} ms · ${receiver.packets} 帧$silent")
+                        report("正在流转", "$host · 往返 $rtt ms · ${receiver.packets} 帧$silent\n" +
+                            "队列 ${stats?.lengthMs ?: 0} / ${stats?.targetMs ?: 0} ms · 平均排队 ${stats?.meanWaitMs?.toInt() ?: 0} ms\n" +
+                            "缺帧 ${stats?.lost ?: 0} · 重缓冲 ${stats?.resets ?: 0} · 跳过 ${stats?.trimmed ?: 0} 包\n" +
+                            receiver.outputInfo)
                     }
                     else -> throw IOException("电脑协议不兼容")
                 }
                 Thread.sleep(500)
             }
         } finally {
+            prefs.unregisterOnSharedPreferenceChangeListener(listener)
             receiver.close()
             runCatching { socket.close() }
+            runCatching { background?.release() }
+            runCatching { wifi?.release() }
+            if (wake.isHeld) wake.release()
         }
     }
 
@@ -296,12 +325,6 @@ class BridgeService : Service(), ServiceConnection {
     }
 
     private inner class Sender(val capture: ICapture, host: String, mode: String, key: String) : AutoCloseable {
-        private fun wifiLock(type: Int) = runCatching {
-            applicationContext.getSystemService(WifiManager::class.java)
-                .createWifiLock(type, "AudioBridge:stream")
-                .apply { acquire() }
-        }.getOrNull()
-
         private val active = AtomicBoolean(true)
         @Volatile var failure: Throwable? = null
         @Volatile var count = 0L

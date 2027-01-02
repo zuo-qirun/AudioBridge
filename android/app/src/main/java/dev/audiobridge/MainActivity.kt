@@ -36,6 +36,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
@@ -44,6 +47,7 @@ import androidx.compose.ui.unit.sp
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import rikka.shizuku.Shizuku
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     private var ready by mutableStateOf(false)
@@ -108,6 +112,7 @@ class MainActivity : ComponentActivity() {
         var direction by rememberSaveable { mutableStateOf(preferences().getString("direction", "send")!!) }
         var sendMode by rememberSaveable { mutableStateOf(preferences().getString("mode", "fast")!!) }
         var recvMode by rememberSaveable { mutableStateOf(preferences().getString("recvMode", "fast")!!) }
+        var targetMs by remember { mutableIntStateOf(receiveTargetMs()) }
         val mode = if (direction == "recv") recvMode else sendMode
         val notify = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
         val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
@@ -199,6 +204,11 @@ class MainActivity : ComponentActivity() {
                         ChoiceCard(direction == "recv", "电脑 → 手机", "电脑声音送到手机",
                             Modifier.weight(1f)) { chooseDirection("recv") }
                     }
+                    if (direction == "recv") {
+                        PlaybackVolumeControl(preferences().outputPercent()) { value ->
+                            preferences().edit().putInt(OutputVolume.Key, value).apply()
+                        }
+                    }
                     Spacer(Modifier.height(2.dp))
                     SectionTitle("传输模式", if (current.running) "切换会自动重连" else null)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -208,12 +218,24 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }
-                    Text(when (mode) {
+                    Text(if (direction == "recv" && targetMs > 0) {
+                        (if (mode == "opus") "Opus · 128 kbps" else "无损 PCM · 48 kHz 立体声") +
+                            " · 手动缓冲 $targetMs ms"
+                    } else when (mode) {
                         "opus" -> "Opus · 128 kbps · 40 ms 起始缓冲 · 自适应"
                         "hifi" -> "无损 PCM · 48 kHz 立体声 · 50 ms 起步，优先抗抖动"
                         else -> "无损 PCM · 48 kHz 立体声 · 25 ms 起步，优先低延迟"
                     }, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 2.dp))
+                    if (direction == "recv") {
+                        ReceiveBuffer(targetMs) { value ->
+                            targetMs = AudioQueue.normalizeTarget(value)
+                            preferences().edit().putInt("receiveTargetMs", targetMs).apply()
+                        }
+                    } else {
+                        Text("接收缓冲在电脑端调节，手动设置优先于模式默认值。",
+                            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                    }
                 }
 
                 AnimatedVisibility(visible = !current.running, enter = fadeIn(tween(200)), exit = fadeOut(tween(120))) {
@@ -249,7 +271,7 @@ class MainActivity : ComponentActivity() {
                                         }
                                     }
                                 } else {
-                                    Text("不需要 Shizuku。电脑端选择「电脑音源」后，手机会自动播放；音量使用手机媒体音量。",
+                                    Text("不需要 Shizuku。电脑端选择「电脑音源」后，手机会自动播放。建议把电脑端的「电脑音量」设为 100%。",
                                         style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
                                 }
                             }
@@ -326,6 +348,70 @@ class MainActivity : ComponentActivity() {
                     lineHeight = 18.sp, modifier = Modifier.padding(bottom = 12.dp))
             }
         }
+    }
+}
+
+@Composable
+private fun PlaybackVolumeControl(initial: Int, onChange: (Int) -> Unit) {
+    var percent by remember { mutableIntStateOf(initial) }
+    fun update(value: Int) {
+        if (value == percent) return
+        percent = value
+        onChange(value)
+    }
+    val colors = MaterialTheme.colorScheme
+    Panel {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("应用输出音量", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            Text(if (percent == 0) "静音" else "$percent%", color = colors.primary,
+                fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
+            TextButton(onClick = { update(100) }, enabled = percent != 100) { Text("还原") }
+        }
+        Slider(value = OutputVolume.toSlider(percent), valueRange = 0f..3f,
+            onValueChange = { update(OutputVolume.fromSlider(it)) },
+            modifier = Modifier.fillMaxWidth().semantics {
+                contentDescription = "应用输出音量"
+                stateDescription = "$percent%"
+            })
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            for (label in listOf("0%", "100% 原声", "300%", "1000%")) {
+                Text(label, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+            }
+        }
+        Text(if (percent > 100) "已开启峰值限制。音量过大或声音失真时请调低。" else
+            "只调节 AudioBridge 播放的电脑声音，系统音量不变。",
+            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+            modifier = Modifier.padding(top = 8.dp))
+    }
+}
+
+@Composable
+private fun ReceiveBuffer(targetMs: Int, onChange: (Int) -> Unit) {
+    val min = AudioQueue.MinTargetMs
+    val max = AudioQueue.MaxTargetMs
+    var draft by remember { mutableIntStateOf(targetMs.takeIf { it > 0 } ?: 20) }
+    val automatic = targetMs == 0
+    Panel {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("接收缓冲", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            Text(if (automatic) "自动" else "手动 · $draft ms", style = MaterialTheme.typography.labelLarge)
+            Spacer(Modifier.width(10.dp))
+            Switch(automatic, { onChange(if (it) 0 else draft) },
+                modifier = Modifier.semantics { contentDescription = "自动调整接收缓冲" })
+        }
+        if (!automatic) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                TextButton(enabled = draft > min, onClick = { draft -= 5; onChange(draft) }) { Text("−5") }
+                Slider(value = draft.toFloat(), onValueChange = { draft = AudioQueue.normalizeTarget(it.roundToInt()) },
+                    onValueChangeFinished = { onChange(draft) }, valueRange = min.toFloat()..max.toFloat(),
+                    steps = (max - min) / 5 - 1,
+                    modifier = Modifier.weight(1f).semantics { contentDescription = "目标缓冲（毫秒）" })
+                TextButton(enabled = draft < max, onClick = { draft += 5; onChange(draft) }) { Text("+5") }
+            }
+        }
+        Text(if (automatic) "根据网络抖动调整。关闭自动后可手动调节。" else
+            "可调 $min–$max ms。声音慢就调小，断续或声音过早就调大。蓝牙耳机还有自身延迟。",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 

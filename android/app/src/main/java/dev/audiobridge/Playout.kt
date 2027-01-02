@@ -8,7 +8,7 @@ import kotlin.math.sign
 
 // Kotlin port of the Windows receive path (AudioQueue, PlayoutDelay,
 // PacketResampler, PcmConcealer). The clock is System.nanoTime for arrivals
-// and output bytes for rendered time; AudioTrack supplies the output pace.
+// and output bytes for rendered time; the audio device supplies the pace.
 
 internal data class QueueStats(
     val lengthMs: Int, val targetMs: Int, val played: Long, val lost: Long,
@@ -46,8 +46,17 @@ internal class PlayoutDelay(mode: String) {
         val delta = sample - transit
         // Follow oscillator drift. Do not let a burst of delayed packets move the baseline.
         transit += delta.coerceIn(-4.0, 4.0) / 100.0
-        val peak = ceil(delta - 0.4).toInt().coerceIn(0, Limit)
+        var peak = ceil(delta - 0.4).toInt().coerceIn(0, Limit)
         if (peak > 16) return
+        // Fast mode trims the reserve for moderate spikes which already recur
+        // within the recent 18 s window (where the higher target would stay
+        // set for a full minute). Rare isolated stalls and Hi-fi/Opus keep the
+        // full peak so they remain lossless. Mirrors Windows PlayoutDelay.
+        if (margin == 0 && peak in 8..10) {
+            var recent = 0
+            for (i in 1..18) recent = max(recent, peaks[((second + History - i) % History).toInt()])
+            if (recent >= 7) peak--
+        }
         val slot = (second % History).toInt()
         peaks[slot] = max(peaks[slot], peak)
     }
@@ -60,16 +69,23 @@ internal class PlayoutDelay(mode: String) {
         var high = 0
         var runnerUp = 0
         var recent = 0
-        for (i in 1..18) recent = max(recent, peaks[((now + History - i) % History).toInt()])
+        var shortPeak = 0
+        for (i in 1..18) {
+            recent = max(recent, peaks[((now + History - i) % History).toInt()])
+            if (i == 6) shortPeak = recent
+        }
         for (peak in peaks) {
             if (peak > high) { runnerUp = high; high = peak }
             else if (peak > runnerUp) runnerUp = peak
         }
         // One long stall should not leave every subsequent packet 100 ms behind.
         required = (max(min(high, 11), min(recent, max(13, runnerUp))) + margin).coerceIn(floor, Limit)
+        val isolated = margin == 0 && high >= 15 && runnerUp <= 9 && shortPeak < high
+        if (isolated) required = max(7, runnerUp)
         if (target < required) target = required
         else if (margin > 0 && now < 16) return
-        else if (target > required && rendered - lastMiss >= 2000 && rendered - lastStep >= 600) {
+        else if (target > required && rendered - lastMiss >= (if (isolated) 1000 else 2000) &&
+            rendered - lastStep >= (if (isolated) 200 else 600)) {
             target--
             lastStep = rendered
         }
@@ -105,7 +121,7 @@ internal class PacketResampler(frames: Int) {
         }
     }
 
-    fun write(source: ShortArray, dest: ShortArray, volume: Float, ramp: Boolean) {
+    fun write(source: ShortArray, dest: ShortArray, ramp: Boolean) {
         for (i in first.indices) {
             var k = first[i]
             var l = 0f
@@ -115,7 +131,7 @@ internal class PacketResampler(frames: Int) {
                 l += source[k++] * w
                 r += source[k++] * w
             }
-            val gain = if (ramp && i < 48) volume * i / 48 else volume
+            val gain = if (ramp && i < 48) i / 48f else 1f
             dest[i * 2] = ToSample(l * gain)
             dest[i * 2 + 1] = ToSample(r * gain)
         }
@@ -199,27 +215,31 @@ internal class PcmConcealer {
 
 // One packet is 240 stereo sample pairs, or 5 ms. Only forced backlog trims
 // can advance the cursor outside the rendering callback.
-internal class AudioQueue(mode: String) : AutoCloseable {
+internal class AudioQueue(mode: String, private val volume: OutputVolume = OutputVolume()) : AutoCloseable {
     companion object {
         const val FrameSize = FRAME_BYTES
         const val Pairs = 240
-        const val HardLimit = 40
+        private const val AutoLimit = 40
+        private const val Capacity = 100
+        const val MinTargetMs = 10
+        const val MaxTargetMs = 300
+        fun normalizeTarget(ms: Int) = if (ms <= 0) 0 else (ms.coerceIn(MinTargetMs, MaxTargetMs) + 2) / 5 * 5
         private val Shorter = PacketResampler(Pairs - 1)
         private val Longer = PacketResampler(Pairs + 1)
     }
 
     private val opus = mode == "opus"
     private val delay = PlayoutDelay(mode)
-    private val deadband = if (mode == "fast") 0.4 else 0.6
+    private val fast = mode == "fast"
+    private val deadband = if (fast) 0.4 else 0.6
     private val decoder: Decoder? = if (opus) Decoder() else null
     private val conceal = PcmConcealer()
-    private val packets = ByteArray(HardLimit * 1275)
-    private val sizes = IntArray(HardLimit)
-    private val arrivals = LongArray(HardLimit)
+    private val packets = ByteArray(Capacity * 1275)
+    private val sizes = IntArray(Capacity)
+    private val arrivals = LongArray(Capacity)
     private val pcm = ShortArray(Pairs * 2)
     private val outSamples = ShortArray(Pairs * 2 + 2)
     private val output = ByteArray(FrameSize + 4)
-    @Volatile var gain: Float = 1f
 
     private var next = 0L
     private var played = 0L
@@ -232,6 +252,8 @@ internal class AudioQueue(mode: String) : AutoCloseable {
     private var waitNanos = 0L
     private var firstArrival = -1L
     private var lastResume = -400L
+    private var newest = -1L
+    private var catchUpUntil = 0L
     private var stalled = 0
     private var readSize = 0
     private var count = 0
@@ -242,18 +264,30 @@ internal class AudioQueue(mode: String) : AutoCloseable {
     private var primed = false
     private var fadeIn = false
     private var resuming = false
+    private var realign = false
+    private var manual = 0
+    private val target get() = if (manual == 0) delay.target else manual
     private var depth = 0.0
     private var correction = 0.0
 
+    @Synchronized
+    fun setTargetMs(ms: Int) {
+        val value = normalizeTarget(ms) / 5
+        if (value == manual) return
+        manual = value
+        realign = firstArrival >= 0
+    }
+
+    @Synchronized
     fun stats() = QueueStats(
-        count * 5, delay.target * 5, played, lost, late, resets, waiting * 5, trimmed,
+        count * 5, target * 5, played, lost, late, resets, waiting * 5, trimmed,
         waitNanos / 1_000_000.0 / max(1, played - lost)
     )
 
     private fun advance(to: Long) {
         var s = next
         while (s < to && count != 0) {
-            val slot = (s % HardLimit).toInt()
+            val slot = (s % Capacity).toInt()
             if (sizes[slot] != 0) { count--; trimmed++; sizes[slot] = 0 }
             s++
         }
@@ -265,23 +299,25 @@ internal class AudioQueue(mode: String) : AutoCloseable {
         if (sequence < 0 || sequence >= Long.MAX_VALUE - 100 || length !in 1..1275 ||
             (!opus && length != FrameSize) || packet.size < length) return false
         if (sequence < next) { late++; return false }
-        if (sequence - next >= HardLimit) {
+        val limit = if (manual == 0) AutoLimit else Capacity
+        if (sequence - next >= limit) {
             // During recovery the radio can deliver a long backlog all at
             // once. Slide the window instead of cutting it to a random
             // length depending on how many times it wrapped.
-            val contiguous = resuming && count == HardLimit && sequence - next == HardLimit.toLong()
-            advance(sequence - (if (contiguous) HardLimit.toLong() else delay.target.toLong()) + 1)
+            val contiguous = resuming && count == limit && sequence - next == limit.toLong()
+            advance(sequence - (if (contiguous) limit else target) + 1)
             if (!resuming) resets++
             primed = false
             resuming = true
             fadeIn = true
             conceal.clear()
         }
-        val slot = (sequence % HardLimit).toInt()
+        val slot = (sequence % Capacity).toInt()
         if (sizes[slot] != 0) return false
         System.arraycopy(packet, 0, packets, slot * 1275, length)
         arrivals[slot] = System.nanoTime()
         sizes[slot] = length
+        newest = max(newest, sequence)
         count++
         if (firstArrival < 0) firstArrival = renderedBytes / FrameSize
         delay.arrival(sequence, renderedBytes / FrameSize - firstArrival)
@@ -292,8 +328,12 @@ internal class AudioQueue(mode: String) : AutoCloseable {
     // Stretch or shorten by at most one stereo sample per packet (0.42%).
     private fun outputPairs(): Int {
         depth += (count - depth) / 100.0
-        val reserve = if (delay.target <= 4 && readSize == 2 * FrameSize) 0.6 else 1.0
-        val error = delay.target + reserve - depth
+        val reserve = when {
+            manual != 0 -> 0.0
+            target <= 5 && readSize <= 2 * FrameSize -> 0.25
+            else -> 1.0
+        }
+        val error = target + reserve - depth
         if (abs(error) <= deadband) return Pairs
         correction += ((error - deadband * sign(error)) * 0.45).coerceIn(-1.0, 1.0)
         val extra = correction.toInt()
@@ -306,10 +346,39 @@ internal class AudioQueue(mode: String) : AutoCloseable {
         outLength = FrameSize
         val rendered = if (firstArrival < 0) 0L else renderedBytes / FrameSize - firstArrival
         delay.tick(rendered)
+        // Only counting present slots misses the time occupied by gaps in
+        // sparse, delayed batches. Limit their span during the first 100 ms.
+        if (resuming && stalled >= 36 && count >= 2 && newest - next + 1 > count + 3)
+            catchUpUntil = rendered + 20
+        if (fast && manual == 0 && rendered < catchUpUntil) {
+            val live = newest + 1 - (target + 2).coerceIn(10, 16)
+            if (next < live) {
+                advance(live)
+                fadeIn = true
+                held = 0
+                consecutiveMisses = 0
+                conceal.clear()
+                depth = count.toDouble()
+            }
+        }
+        // A slow device open can leave 100+ ms queued before the first
+        // callback. Clock correction only drains ~4 ms/s. Skip stale audio
+        // once, but don't follow each normal capture or Wi-Fi burst.
+        val behind = count > target + 6 && (manual != 0 || played == 0L ||
+            (primed && depth > target + 6 && count > target + 8))
+        if (realign || behind) {
+            val keep = if (realign || manual != 0) target else target + 1
+            while (count > keep) advance(next + 1)
+            primed = false
+            resuming = false
+            realign = false
+            fadeIn = true
+            conceal.clear()
+        }
         if (!primed) {
-            val largeFirstBatch = !resuming && count >= delay.target + 3 &&
+            val largeFirstBatch = manual == 0 && !resuming && count >= target + 3 &&
                 rendered < (1 + readSize / FrameSize).coerceIn(3, 5).toLong()
-            if (largeFirstBatch || count < (if (resuming) 2 else delay.target)) {
+            if (largeFirstBatch || count < (if (resuming && manual == 0) 2 else target)) {
                 if (resuming) { waiting++; stalled++ }
                 output.fill(0, 0, outLength)
                 return
@@ -318,13 +387,13 @@ internal class AudioQueue(mode: String) : AutoCloseable {
                 // Retain a little more of a burst if several stalls occur
                 // within two seconds. After 350 ms of silence, skip stale
                 // audio and return close to the live edge immediately.
-                val keep = if (stalled >= 70) delay.target.coerceIn(14, 20)
+                val keep = if (manual != 0) target else if (stalled >= 70) target.coerceIn(14, 20)
                     else if (rendered - lastResume < 400) 35 else 26
                 while (count > keep) advance(next + 1)
                 lastResume = rendered
                 stalled = 0
             }
-            while (sizes[(next % HardLimit).toInt()] == 0) next++
+            while (sizes[(next % Capacity).toInt()] == 0) next++
             primed = true
             resuming = false
             depth = count.toDouble()
@@ -336,12 +405,12 @@ internal class AudioQueue(mode: String) : AutoCloseable {
         if (held != 0 && count > 0) {
             // If a held packet really was lost, its time has already been
             // covered by concealment. Do not synthesize the same gap twice.
-            while (held > 0 && sizes[(next % HardLimit).toInt()] == 0) { next++; held-- }
+            while (held > 0 && sizes[(next % Capacity).toInt()] == 0) { next++; held-- }
             held = 0
         }
 
         played++
-        val slot = (next % HardLimit).toInt()
+        val slot = (next % Capacity).toInt()
         val present = sizes[slot] != 0
         val dataOffset = slot * 1275
         val dataLength = sizes[slot]
@@ -386,20 +455,19 @@ internal class AudioQueue(mode: String) : AutoCloseable {
 
         val pairs = if (present) outputPairs() else Pairs
         outLength = pairs * 4
-        val volume = gain
         val ramp = present && fadeIn
         if (present) fadeIn = false
         if (pairs != Pairs) {
-            (if (pairs > Pairs) Longer else Shorter).write(pcm, outSamples, volume, ramp)
-        } else if (!ramp && volume == 1f) {
-            System.arraycopy(pcm, 0, outSamples, 0, Pairs * 2)
+            (if (pairs > Pairs) Longer else Shorter).write(pcm, outSamples, ramp)
         } else {
-            for (i in 0 until pairs) {
-                val g = if (ramp && i < 48) volume * i / 48 else volume
+            System.arraycopy(pcm, 0, outSamples, 0, Pairs * 2)
+            if (ramp) for (i in 0 until 48) {
+                val g = i / 48f
                 outSamples[i * 2] = (pcm[i * 2] * g).toInt().toShort()
                 outSamples[i * 2 + 1] = (pcm[i * 2 + 1] * g).toInt().toShort()
             }
         }
+        volume.process(outSamples, pairs)
         for (i in 0 until pairs * 2) {
             val v = outSamples[i].toInt()
             output[i * 2] = v.toByte()

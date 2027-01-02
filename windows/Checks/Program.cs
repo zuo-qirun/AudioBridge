@@ -10,9 +10,9 @@ using Concentus;
 using Concentus.Enums;
 using NAudio.Wave;
 
-if (args is ["wifi", var serial, var phone, var pc, var dex, var apk, var duration, var profile, var trace])
+if (args is ["wifi", var serial, var phone, var pc, var dex, var apk, var duration, var profile, var trace, .. var options])
 {
-    WifiChecks.Run(serial, phone, pc, dex, apk, duration, profile, trace);
+    WifiChecks.Run(serial, phone, pc, dex, apk, duration, profile, trace, options.Length == 0 ? 0 : int.Parse(options.Single()));
     return;
 }
 
@@ -64,6 +64,74 @@ try
     }
 
     SignalChecks.Run();
+    Expect(AudioQueue.NormalizeTarget(-1) == 0 && AudioQueue.NormalizeTarget(1) == 10 &&
+        AudioQueue.NormalizeTarget(18) == 20 && AudioQueue.NormalizeTarget(int.MaxValue) == 300,
+        "manual playout bounds and 5 ms steps");
+    foreach (string mode in new[] { "fast", "hifi", "opus" })
+    {
+        var delay = new PlayoutDelay(mode);
+        delay.Arrival(0, 0);
+        delay.Arrival(10, 26);
+        delay.Tick(200);
+        Expect(delay.Target >= 13, $"{mode} initially cushions a large delay");
+        for (int i = 2; i <= 14; i++) delay.Tick(i * 200);
+        Expect(mode == "fast" ? delay.Target == 7 : delay.Target >= 13, $"{mode} isolated peak recovery");
+    }
+    using (var sparse = new AudioQueue("fast") { Gain = 1 })
+    {
+        var blank = new byte[960];
+        var liveBlock = new byte[960];
+        var result = new byte[960];
+        MemoryMarshal.Cast<byte, short>(liveBlock).Fill(1024);
+        for (int i = 0; i < 5; i++) sparse.Offer(i, blank);
+        for (int i = 0; i < 45; i++) sparse.Read(result, 0, result.Length);
+        sparse.Offer(5, blank);
+        for (int i = 25; i < 35; i++) sparse.Offer(i, liveBlock);
+        sparse.Read(result, 0, result.Length);
+        Expect(sparse.Recovery.Trimmed == 1 && BinaryPrimitives.ReadInt16LittleEndian(result.AsSpan(400)) == 1024,
+            "skip sparse stale packets after an outage");
+    }
+    using (var adjustable = new AudioQueue("fast") { Gain = 1 })
+    {
+        var marker = new byte[960];
+        var rendered = new byte[960];
+        void AddMarker(int i)
+        {
+            MemoryMarshal.Cast<byte, short>(marker).Fill((short)(1000 + i));
+            if (!adjustable.Offer(i, marker)) throw new Exception("manual queue rejected packet");
+        }
+        adjustable.SetTargetMs(300);
+        for (int i = 0; i < 59; i++) AddMarker(i);
+        adjustable.Read(rendered, 0, 960);
+        Expect(adjustable.Stats is { Played: 0, Target: 300, Length: 295 }, "wait for 300 ms");
+        AddMarker(59);
+        adjustable.Read(rendered, 0, 960);
+        Expect(BinaryPrimitives.ReadInt16LittleEndian(rendered) == 1000, "manual start");
+        adjustable.SetTargetMs(10);
+        adjustable.Read(rendered, 0, 960);
+        Expect(adjustable.Stats is { Target: 10, Length: 5 } && adjustable.Recovery.Trimmed == 57 &&
+            BinaryPrimitives.ReadInt16LittleEndian(rendered.AsSpan(400)) == 1058, "shrink to live audio with fade");
+        adjustable.SetTargetMs(25);
+        adjustable.Read(rendered, 0, 960);
+        Expect(rendered.All(b => b == 0), "grow without replaying old samples");
+        for (int i = 60; i < 64; i++) AddMarker(i);
+        for (int i = 0; i < 9; i++) adjustable.Read(rendered, 0, 960);
+        Expect(adjustable.Stats is { Target: 25, Resets: 1 }, "underrun preserves manual target");
+        adjustable.SetTargetMs(0);
+        Expect(adjustable.Stats.Target > 25, "adaptive playout resumes");
+    }
+    using (var paused = new AudioQueue("fast"))
+    {
+        var block = new byte[960];
+        for (int i = 0; i < 30; i++) paused.Offer(i, block);
+        Thread.Sleep(65);
+        paused.Read(block, 0, block.Length);
+        Expect(paused.Stats.Length == 20 && paused.Recovery.Trimmed == 25, "device startup skips stale frames");
+    }
+    Expect(Receiver.SenderGain(-1) == 0f && Receiver.SenderGain(0) == 0f &&
+        Receiver.SenderGain(50) == .5f && Receiver.SenderGain(100) == 1f &&
+        Receiver.SenderGain(101) == 1f && Receiver.SenderGain(300) == 1f,
+        "computer volume 0-100%, old boosts capped at unity");
     using var session = new StreamSession("fast");
     session.Audio.Gain = 1;
     byte[] data = new byte[960];
@@ -215,6 +283,9 @@ try
         Thread.Sleep(5);
     }
     Expect(Exchange("PING 2") == "LIVE" && receiver.Streaming, "TCP TLS + UDP");
+    receiver.ReceiveTargetMs = 70;
+    Expect(Exchange("PING 2") == "LIVE" && receiver.Metrics.Contains("/ 70 ms"), "adjust delay while connected");
+    receiver.ReceiveTargetMs = 0;
     receiver.Output = new("other", true);
     Expect(Exchange("PING 2") == "LIVE" && switched.Wait(2000) && Exchange("PING 2") == "LIVE",
         "hot swap preserves control and capture");
@@ -275,7 +346,8 @@ try
             return source;
         };
         FakeCapture Last() { lock (sources) return sources[^1]; }
-        using var reverse = new Receiver(id, playback: null, port: reversePort, capture: factory) { Gain = 1 };
+        using var reverse = new Receiver(id, playback: null, port: reversePort, capture: factory)
+            { Gain = .25f, ComputerVolume = 200 };
         reverse.Start(false);
         using var reverseUdp = new UdpClient(0);
         int reversePortPhone = ((IPEndPoint)reverseUdp.Client.LocalEndPoint!).Port;
@@ -315,9 +387,22 @@ try
                 bool ok = decode.TryOpen(datagram, plain, out long seq, out int length);
                 Expect(ok && length == 960 && seq > previous, "reverse packet authenticates and is fresh");
                 var samples = MemoryMarshal.Cast<byte, short>(plain.AsSpan(0, length));
-                Expect(samples.IndexOf((short)1234) >= 0 && samples.Length == 480, "reverse PCM carries captured samples");
+                Expect(samples.IndexOfAnyExcept((short)1234) < 0 && samples.Length == 480, "reverse PCM preserves original samples");
                 previous = seq;
                 verified++;
+            }
+            foreach (var (percent, expected) in new[] { (0, 0), (50, 617), (100, 1234), (20, 247), (300, 1234) })
+            {
+                reverse.ComputerVolume = percent;
+                bool matched = false;
+                for (int i = 0; i < 100 && !matched; i++)
+                {
+                    var from = new IPEndPoint(IPAddress.Any, 0);
+                    var datagram = reverseUdp.Receive(ref from);
+                    matched = decode.TryOpen(datagram, plain, out _, out int length) && length == 960 &&
+                        MemoryMarshal.Cast<byte, short>(plain.AsSpan(0, length)).IndexOfAnyExcept((short)expected) < 0;
+                }
+                Expect(matched && reverse.Gain == .25f, $"live computer volume {percent}% independent of phone");
             }
             Expect(Ask($"RECV {reversePortPhone} 2 1") == "LIVE" && reverse.Streaming && reverse.State.Contains("未收到音频"),
                 "reverse live and starved diagnosis");
@@ -352,7 +437,7 @@ try
     {
         const int opusPort = 48375;
         using var reverse = new Receiver(id, playback: null, port: opusPort,
-            capture: (name, sink) => new FakeCapture(sink, name)) { Gain = 1 };
+            capture: (name, sink) => new FakeCapture(sink, name)) { ComputerVolume = 100 };
         reverse.Capture = new("pc", true);
         reverse.Start(false);
         using var opusUdp = new UdpClient(0);
@@ -398,6 +483,35 @@ try
         long loopFrames = 0;
         if (devices.Count > 0 && snapshot.Resolve("") is { } defaultDevice)
         {
+            int rawPeriods = 0, rawAttempted = 0, rawCompleted = 0;
+            foreach (var endpoint in devices)
+            {
+                if (LowLatencyClient.TryOpen(endpoint.Id) is not { } raw) continue;
+                using (raw)
+                {
+                    var mix = raw.GetMixFormat();
+                    var periods = raw.GetSharedPeriods(mix);
+                    Console.WriteLine($"LowLatency device={endpoint.Name} mix={mix.SampleRate}/{mix.BitsPerSample}/{mix.Channels}/{mix.Encoding} periods={periods}");
+                    if (periods is not { } p || p.Min < 1 || p.Min > p.Default || p.Default > p.Max) continue;
+                    rawPeriods++;
+                    if (mix.SampleRate != 48000 || mix.Channels != 2) continue;
+                    if (!raw.InitializeShared(p.Min, mix, 0x00040000)) continue;
+                    rawAttempted++;
+                    using var rawSignal = new AutoResetEvent(false);
+                    raw.SetEventHandle(rawSignal.SafeWaitHandle.DangerousGetHandle());
+                    int rawCapacity = checked((int)raw.GetBufferSize());
+                    if (rawCapacity > 0 && raw.RenderBuffer(rawCapacity) != nint.Zero)
+                    {
+                        raw.RenderRelease(rawCapacity, true);
+                        raw.Start();
+                        raw.Stop();
+                        rawCompleted++;
+                    }
+                }
+            }
+            Expect(rawPeriods > 0, "IAudioClient3 shared period query");
+            Console.WriteLine($"LowLatency render attempts={rawAttempted} completed={rawCompleted}");
+            Expect(rawCompleted == rawAttempted, "IAudioClient3 low-period render buffer");
             using var loop = new LoopbackCapture(defaultDevice.Id, _ => { if (Interlocked.Increment(ref loopFrames) == 20) loopFrame.Set(); });
             Expect(loopFrame.Wait(3000) && loop.Running, "WASAPI loopback idle clock");
             Expect(loop.Error == null, "WASAPI loopback reports no error");

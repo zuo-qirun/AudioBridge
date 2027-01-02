@@ -17,10 +17,10 @@ namespace AudioBridge;
 public sealed partial class MainPage : Page, IDisposable
 {
     private record Settings(string Id = "", string Name = "", int Volume = 70, bool Enabled = true,
-        string CaptureId = "", string CaptureName = "");
+        string CaptureId = "", string CaptureName = "", int ReceiveTargetMs = 0, int? ComputerVolume = null);
     private readonly string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AudioBridge");
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(1) };
-    private Settings settings = new();
+    private Settings settings = new(ComputerVolume: 100);
     private Identity? identity;
     private Receiver? receiver;
     private bool updating;
@@ -47,9 +47,22 @@ public sealed partial class MainPage : Page, IDisposable
             _ = WatchNetwork(receiver, lifetime.Token);
             if (Environment.GetEnvironmentVariable("AUDIOBRIDGE_DIAGNOSTICS") == "1")
                 _ = Task.Run(() => RecordCounters(receiver, lifetime.Token));
-            Volume.Value = settings.Volume;
+            Volume.Value = Math.Clamp(settings.Volume, 0, 100);
+            // The old shared 0–100 slider applied twice its displayed gain to PC audio.
+            ComputerVolume.Value = Math.Clamp(settings.ComputerVolume ?? 2 * (int)Volume.Value, 0, Receiver.MaxComputerVolume);
             EnabledSwitch.IsOn = settings.Enabled;
+            int target = AudioQueue.NormalizeTarget(settings.ReceiveTargetMs);
+            AutoBuffer.IsOn = target == 0;
+            BufferMs.Value = target == 0 ? 20 : target;
+            AutoBuffer.Toggled += (_, _) => Change();
+            BufferMs.ValueChanged += (_, args) =>
+            {
+                int ms = double.IsFinite(args.NewValue) ? AudioQueue.NormalizeTarget((int)Math.Round(args.NewValue)) : 20;
+                if (BufferMs.Value != ms) BufferMs.Value = ms;
+                else Change();
+            };
             Volume.ValueChanged += (_, _) => Change();
+            ComputerVolume.ValueChanged += (_, _) => Change();
             EnabledSwitch.Toggled += (_, _) => Change();
             Change(false);
             timer.Tick += (_, _) => Refresh();
@@ -103,8 +116,16 @@ public sealed partial class MainPage : Page, IDisposable
     {
         if (receiver == null) return;
         receiver.Gain = (float)Volume.Value / 100;
+        receiver.ComputerVolume = (int)ComputerVolume.Value;
         Percent.Text = $"{Volume.Value:0}%";
-        settings = settings with { Volume = (int)Volume.Value, Enabled = EnabledSwitch.IsOn };
+        ComputerPercent.Text = $"{ComputerVolume.Value:0}%";
+        int target = AutoBuffer.IsOn ? 0 : (int)BufferMs.Value;
+        receiver.ReceiveTargetMs = target;
+        BufferMs.Visibility = AutoBuffer.IsOn ? Visibility.Collapsed : Visibility.Visible;
+        BufferHint.Text = AutoBuffer.IsOn ? "根据网络抖动调整。电脑声音送到手机时，请在手机上调节。" :
+            "10–300 ms，每次 5 ms。声音慢就调小，断续或声音过早就调大。";
+        settings = settings with { Volume = (int)Volume.Value, ComputerVolume = (int)ComputerVolume.Value,
+            Enabled = EnabledSwitch.IsOn, ReceiveTargetMs = target };
         SetRoute();
         if (!persist) return;
         var copy = settings;
@@ -219,7 +240,6 @@ public sealed partial class MainPage : Page, IDisposable
     {
         if (receiver == null || identity == null) return;
         State.Text = !settings.Enabled ? "已暂停流转" : receiver.State;
-        VolumeLabel.Text = receiver.Sending ? "电脑音量" : "手机音量";
         Detail.Text = outputs == null ? "正在读取播放设备…" :
             !settings.Enabled ? "电脑音频与手机音频均已暂停。手机音频送电脑和电脑音频送手机不能同时进行。" :
             receiver.Peer.Length > 0 ? "已连接 · " + receiver.Peer :

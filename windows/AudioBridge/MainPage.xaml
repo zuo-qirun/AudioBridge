@@ -27,15 +27,41 @@
                 HorizontalAlignment="Stretch" SelectionChanged="SelectDevice"/>
             <TextBlock x:Name="Hint" TextWrapping="Wrap"
                 Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="13" Margin="0,-7,0,0"/>
+            <Grid ColumnSpacing="12">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <StackPanel Spacing="4" VerticalAlignment="Center">
+                    <TextBlock Text="手机 → 电脑 · 接收缓冲" FontWeight="SemiBold"/>
+                    <TextBlock x:Name="BufferHint" TextWrapping="Wrap" FontSize="13"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                </StackPanel>
+                <ToggleSwitch x:Name="AutoBuffer" Grid.Column="1" IsOn="True" MinWidth="0"
+                    OnContent="自动" OffContent="手动" AutomationProperties.Name="自动调整接收缓冲"/>
+            </Grid>
+            <NumberBox x:Name="BufferMs" Header="目标缓冲（毫秒）" Visibility="Collapsed"
+                Minimum="10" Maximum="300" SmallChange="5" LargeChange="25"
+                SpinButtonPlacementMode="Inline" HorizontalAlignment="Stretch"/>
             <ComboBox x:Name="Sources" Header="电脑音源" DisplayMemberPath="Name" PlaceholderText="正在读取播放设备…"
                 HorizontalAlignment="Stretch" SelectionChanged="SelectSource"/>
             <TextBlock x:Name="CaptureHint" TextWrapping="Wrap"
                 Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="13" Margin="0,-7,0,0"/>
-            <Grid>
-                <TextBlock x:Name="VolumeLabel" Text="手机音量" VerticalAlignment="Center"/>
-                <TextBlock x:Name="Percent" HorizontalAlignment="Right"/>
+            <Grid ColumnSpacing="12" RowSpacing="2">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="48"/>
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+                <TextBlock Text="手机音量" VerticalAlignment="Center"/>
+                <Slider Grid.Column="1" x:Name="Volume" Minimum="0" Maximum="100" StepFrequency="1"
+                    AutomationProperties.Name="手机音量（手机到电脑）"/>
+                <TextBlock Grid.Column="2" x:Name="Percent" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                <TextBlock Grid.Row="1" Text="电脑音量" VerticalAlignment="Center"/>
+                <Slider Grid.Row="1" Grid.Column="1" x:Name="ComputerVolume" Minimum="0" Maximum="100" StepFrequency="1"
+                    AutomationProperties.Name="电脑音量（电脑到手机）"/>
+                <TextBlock Grid.Row="1" Grid.Column="2" x:Name="ComputerPercent" HorizontalAlignment="Right" VerticalAlignment="Center"/>
             </Grid>
-            <Slider x:Name="Volume" Minimum="0" Maximum="100" Margin="0,-9,0,0" AutomationProperties.Name="流转音量"/>
+            <TextBlock Text="电脑声音偏小时，请在手机的「电脑 → 手机」中调高「应用输出音量」。"
+                TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="13" Margin="0,-7,0,0"/>
             <Grid ColumnSpacing="12">
                 <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                 <Button x:Name="Pair" Style="{StaticResource AccentButtonStyle}" Click="ShowPair" Content="配对手机" HorizontalAlignment="Stretch"/>

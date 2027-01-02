@@ -25,13 +25,14 @@ public sealed class Sender : IDisposable
     ICaptureSource? capture;
     string? error;
     volatile bool stopped, started;
-    public volatile float Gain = 1f;
+    readonly Func<float> getGain;
     long sequence, sent;
 
     public Sender(string id, string mode, Func<ReadOnlyMemory<byte>, bool> transmit,
-        Func<string, FrameSink, ICaptureSource>? open = null)
+        Func<string, FrameSink, ICaptureSource>? open = null, Func<float>? getGain = null)
     {
         this.transmit = transmit;
+        this.getGain = getGain ?? (() => 1f);
         this.open = open ?? ((name, sink) => new LoopbackCapture(name, sink));
         codec = new PacketCodec(mode, Key);
         if (mode == "opus")
@@ -90,9 +91,11 @@ public sealed class Sender : IDisposable
         if (stopped || !started) return;
         try
         {
-            float gain = Gain;
+            // Read each block, independently of the phone's 500 ms control heartbeat.
+            float gain = Math.Clamp(getGain(), 0f, 1f);
             var source = MemoryMarshal.Cast<byte, short>(frame);
-            for (int i = 0; i < 480; i++) pcm[i] = (short)(source[i] * gain);
+            if (gain == 1f) source.CopyTo(pcm);
+            else for (int i = 0; i < pcm.Length; i++) pcm[i] = (short)MathF.Round(source[i] * gain);
             ReadOnlySpan<byte> payload;
             if (encoder != null)
             {

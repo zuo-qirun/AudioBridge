@@ -13,13 +13,14 @@
     <ApplicationIcon>Assets\AppIcon.ico</ApplicationIcon>
     <Nullable>enable</Nullable>
     <PublishTrimmed>false</PublishTrimmed>
-    <Version>0.3.0</Version>
+    <Version>0.4.0</Version>
   </PropertyGroup>
   <ItemGroup>
     <Content Include="Assets\AppIcon.ico" CopyToPublishDirectory="PreserveNewest" />
     <Manifest Include="$(ApplicationManifest)" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.28000.3231" />
-    <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.7.2" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.7.2" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.Runtime" Version="2.7.2" />
     <FrameworkReference Include="Microsoft.WindowsDesktop.App.WindowsForms" />
     <ProjectReference Include="../Core/Core.csproj" />
     <PackageReference Include="QRCoder" Version="1.6.0" />
@@ -30,5 +31,13 @@
       <UiFiles Include="$(TargetDir)*.xbf;$(TargetDir)$(AssemblyName).pri" />
     </ItemGroup>
     <Copy SourceFiles="@(UiFiles)" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
+  </Target>
+  <!-- Framework-dependent publish: drop components this WinUI app never references. -->
+  <Target Name="PruneUnusedWinUIComponents" AfterTargets="Publish" Condition="'$(WindowsAppSDKSelfContained)' == 'false'">
+    <ItemGroup>
+      <_UnusedWinUIComponent Include="Microsoft.Security.Authentication.OAuth.Projection.dll;Microsoft.Web.WebView2.Core.dll;Microsoft.Web.WebView2.Core.Projection.dll;WebView2Loader.dll;Microsoft.Windows.ApplicationModel.Background.Projection.dll;Microsoft.Windows.ApplicationModel.Background.UniversalBGTask.dll;Microsoft.Windows.ApplicationModel.DynamicDependency.Projection.dll;Microsoft.Windows.ApplicationModel.WindowsAppRuntime.Projection.dll;Microsoft.Windows.AppLifecycle.Projection.dll;Microsoft.Windows.AppNotifications.Builder.Projection.dll;Microsoft.Windows.AppNotifications.Projection.dll;Microsoft.Windows.BadgeNotifications.Projection.dll;Microsoft.Windows.Foundation.Projection.dll;Microsoft.Windows.Management.Deployment.Projection.dll;Microsoft.Windows.Media.Capture.Projection.dll;Microsoft.Windows.PushNotifications.Projection.dll;Microsoft.Windows.Security.AccessControl.Projection.dll;Microsoft.Windows.Storage.Pickers.Projection.dll;Microsoft.Windows.Storage.Projection.dll;Microsoft.Windows.System.Power.Projection.dll;Microsoft.Windows.System.Projection.dll" />
+      <_UnusedWinUIComponentPath Include="$(PublishDir)%(_UnusedWinUIComponent.Identity)" />
+    </ItemGroup>
+    <Delete Files="@(_UnusedWinUIComponentPath)" />
   </Target>
 </Project>
